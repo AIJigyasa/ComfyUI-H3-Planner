@@ -1,20 +1,34 @@
 name: Publish to Comfy registry
+
+# Publishes whenever pyproject.toml changes on main, which in practice means
+# whenever `version` is bumped. It publishes the REPOSITORY, not anyone's local
+# folder, so push the code before bumping the version or a stale copy goes out.
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+      - master
     paths:
       - "pyproject.toml"
+
+permissions:
+  issues: write
 
 jobs:
   publish-node:
     name: Publish Custom Node to registry
     runs-on: ubuntu-latest
+    # Forks inherit this workflow but not the secret; without the guard every
+    # fork that edits pyproject.toml gets a failed run.
+    if: ${{ github.repository_owner == 'AIJigyasa' }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v7
-      - name: Publish Custom Node
-        uses: Comfy-Org/publish-node-action@main
+        uses: actions/checkout@v4
         with:
-          personal_access_token: ${{pat-b3cfdebc-f1c0-4eee-b46d-67677138b2f5}}
+          submodules: true
+      - name: Publish Custom Node
+        uses: Comfy-Org/publish-node-action@v1
+        with:
+          # Settings -> Secrets and variables -> Actions -> REGISTRY_ACCESS_TOKEN
+          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}

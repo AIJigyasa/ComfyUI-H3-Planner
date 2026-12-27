@@ -1,0 +1,29 @@
+# Excluded from the package users install. Same syntax as .gitignore.
+
+# development only
+tests/
+run_tests.sh
+DESIGN.md
+RELEASE_NOTES.md
+_smoke/
+
+# README screenshots live on GitHub only
+docs/
+
+# repository plumbing; the registry fetches the icon by URL, not from the package
+.github/
+icon.png
+
+# left behind by a publish run: the security check's cache, and the built
+# package itself, which the next publish would otherwise package again
+.ruff_cache/
+node.zip
+
+# Python and editor leftovers
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store

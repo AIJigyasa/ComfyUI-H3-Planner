@@ -42,6 +42,15 @@ const CSS = `
   cursor:pointer; position:relative; }
 .h3p-strip.fit .h3p-card { flex:1 1 auto; }
 .h3p-card.sel { border-color:#5b9bd5; background:#2c3742; }
+/* Shift-click range for "Render selected". */
+.h3p-card.inrange { border-color:#6fae6f; background:#2b3a2b; }
+.h3p-play { background:#2f4a2f; border:1px solid #4d7a4d; color:#bfe6bf;
+  border-radius:4px; padding:0 5px; font-size:10px; line-height:14px;
+  cursor:pointer; flex:0 0 auto; }
+.h3p-play:hover { background:#3b5e3b; }
+.h3p-btn.go { background:#2f4a2f; border-color:#4d7a4d; color:#d6f0d6; }
+.h3p-status { font-size:10px; opacity:.75; white-space:nowrap; overflow:hidden;
+  text-overflow:ellipsis; padding:0 2px; }
 .h3p-card.locked { opacity:.62; }
 .h3p-head { display:flex; justify-content:space-between; align-items:center;
   gap:4px; }
@@ -156,6 +165,27 @@ function thumbUrl(info) {
   return api.apiURL("/view?" + q.toString());
 }
 
+/* Show only the render fields the chosen mode reads: `segment` for one
+   segment, the range pair for a range. Hidden, not removed, so their values
+   survive and a saved workflow loads them where they belong. */
+function setWidgetHidden(widget, hidden) {
+  if (!widget || !!widget.hidden === hidden) return false;
+  if (!("_h3pSize" in widget)) widget._h3pSize = widget.computeSize;
+  widget.hidden = hidden;
+  widget.computeSize = hidden ? () => [0, -4] : widget._h3pSize;
+  return true;
+}
+
+function applyRenderMode(node) {
+  const mode = node.widgets?.find((w) => w.name === "render")?.value;
+  if (mode == null) return;
+  const find = (n) => node.widgets?.find((w) => w.name === n);
+  let changed = setWidgetHidden(find("segment"), mode !== "one segment");
+  changed = setWidgetHidden(find("range_from"), mode !== "range") || changed;
+  changed = setWidgetHidden(find("range_to"), mode !== "range") || changed;
+  if (changed) node.setDirtyCanvas(true, true);
+}
+
 /* --------------------------------------------------------------- the UI */
 
 class TimelineStrip {
@@ -177,10 +207,64 @@ class TimelineStrip {
     this.editor = document.createElement("div");
     this.editor.className = "h3p-edit";
     this.root.append(this.bar, this.strip, this.editor);
+    this.root.addEventListener("wheel", (e) => this.onWheel(e), { passive: false });
+    this.wirePan();
 
     this.read();
     this.render();
     this.refresh();
+  }
+
+  /* Middle mouse pans the canvas, as it does over any other node. The board
+     covers the canvas, so the drag is handed on, before a card or the prompt
+     box can take it. */
+  wirePan() {
+    const pass = (type, mine, method) => this.root.addEventListener(type, (e) => {
+      if (!mine(e) || !app.canvas) return;
+      e.preventDefault();
+      e.stopPropagation();
+      app.canvas[method](e);
+    }, true);
+    pass("pointerdown", (e) => e.button === 1, "processMouseDown");
+    pass("pointermove", (e) => (e.buttons & 4) === 4, "processMouseMove");
+    pass("pointerup", (e) => e.button === 1, "processMouseUp");
+    // Otherwise Windows browsers start their own autoscroll over the strip.
+    this.root.addEventListener("mousedown", (e) => {
+      if (e.button === 1) e.preventDefault();
+    }, true);
+  }
+
+  /* The wheel belongs to the canvas unless something here can really scroll.
+     The strip and the prompt box are scroll areas, so the browser handed them
+     every wheel event: zooming stopped the moment the pointer crossed the
+     node, and once zoomed in far enough that the cards filled the screen
+     there was nowhere left to zoom back out from. */
+  onWheel(e) {
+    const ta = e.target.closest?.(".h3p-ta");
+    if (ta && !e.ctrlKey && !e.metaKey) {
+      const down = e.deltaY > 0;
+      const room = down ? ta.scrollTop + ta.clientHeight < ta.scrollHeight - 1
+                        : ta.scrollTop > 0;
+      if (room) return;                     // let the prompt box scroll
+    }
+    const strip = e.target.closest?.(".h3p-strip");
+    if (strip && !e.ctrlKey && !e.metaKey) {
+      const sideways = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
+      if (sideways && strip.scrollWidth > strip.clientWidth) return;
+      // Fit mode wraps into rows that scroll vertically; Shift scrolls them.
+      if (e.shiftKey && strip.scrollHeight > strip.clientHeight) return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const target = app.canvas?.canvas;
+    if (!target) return;
+    target.dispatchEvent(new WheelEvent("wheel", {
+      deltaX: e.deltaX, deltaY: e.deltaY, deltaZ: e.deltaZ,
+      deltaMode: e.deltaMode, clientX: e.clientX, clientY: e.clientY,
+      screenX: e.screenX, screenY: e.screenY, ctrlKey: e.ctrlKey,
+      shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey,
+      bubbles: true, cancelable: true,
+    }));
   }
 
   /* Card shape follows the video. Keeping the thumbnail area roughly constant
@@ -297,9 +381,10 @@ class TimelineStrip {
   // The node hands back the authored JSON it actually used. Without this the
   // cards stay empty whenever the timeline arrives through the input wire,
   // because they read the widget and nothing had written to it.
-  adopt(authoredJson, fromInput, project, pass, width, height) {
+  adopt(authoredJson, fromInput, project, pass, width, height, renderNote) {
+    if (renderNote != null) this.renderNote = renderNote;
     if (project) this.project = project;
-    if (pass) this.pass = pass;
+    if (pass) this.pass = this.renderPass = pass;
     if (width > 0 && height > 0) this.applyAspect(width, height);
     if (!authoredJson || !this.jsonWidget) return;
     if (this.jsonWidget.value === authoredJson) { this.refresh(); return; }
@@ -399,6 +484,92 @@ class TimelineStrip {
     this.render();
   }
 
+  /* ---- queueing renders from the cards ---- */
+
+  // The shift-click range, as [first, last] card indexes, or null.
+  rangeSel() {
+    if (this.rangeTo == null || this.rangeTo === this.selected) return null;
+    return [Math.min(this.selected, this.rangeTo), Math.max(this.selected, this.rangeTo)];
+  }
+
+  // Cards with nothing stored for this pass and free to claim — the same test
+  // the server's is_outstanding makes, so the queue count matches the work.
+  // The pass the server renders is H3 Project's render_pass, which the last
+  // run reported. The draft/final buttons only choose which clips are SHOWN.
+  runPass() { return this.renderPass || this.pass; }
+
+  outstanding(from, to) {
+    const pass = this.runPass();
+    let n = 0;
+    this.doc.segments.slice(from, to + 1).forEach((s) => {
+      const live = this.live[s.id] || {};
+      if (live.state === "locked" || live.state === "running") return;
+      // `clips`, not `_vault`: _vault only lists clips whose file still
+      // exists, and the server counts the record, so a card with a deleted
+      // file queued a run the server then refused.
+      if (!live.clips?.[pass]) n++;
+    });
+    return n;
+  }
+
+  setWidget(name, value) {
+    const w = this.node.widgets?.find((x) => x.name === name);
+    if (!w) return false;
+    w.value = value;
+    try { w.callback?.(value); } catch (e) {}
+    return true;
+  }
+
+  async queueRender(mode, runs, fields) {
+    // Nothing takes `shot`, so the Timeline would claim nothing and the queue
+    // would run the graph for no clip at all. Say so instead.
+    const slot = this.node.outputs?.findIndex((o) => o.name === "shot");
+    if (slot == null || slot < 0 || !(this.node.outputs[slot].links?.length)) {
+      alert("Connect the Timeline's `shot` output to H3 Shot Outputs (and "
+            + "Pass Gate / Vault Write) first — nothing renders without it.");
+      return;
+    }
+    if (!this.setWidget("render", mode)) {
+      alert("This H3 Timeline has no render control — reload the page after "
+            + "updating the H3 Planner pack.");
+      return;
+    }
+    for (const [k, v] of Object.entries(fields || {})) this.setWidget(k, v);
+    applyRenderMode(this.node);
+    this.node.setDirtyCanvas(true, true);
+    // One queued run per segment. The server claims a different segment each
+    // time, so this renders the selection whether or not auto-advance is on;
+    // with it on, auto-advance sees these waiting and leaves them to it.
+    await app.queuePrompt(0, Math.max(1, runs));
+  }
+
+  renderOne(i) {
+    this.queueRender("one segment", 1, { segment: i + 1 });
+  }
+
+  renderSelected() {
+    const r = this.rangeSel();
+    if (!r) return;
+    const left = this.outstanding(r[0], r[1]);
+    if (!left) {
+      alert(`Cards ${r[0] + 1}–${r[1] + 1} already have a ${this.runPass()} clip `
+            + "(or are locked or running). Use Redo on a card, or ▶ on it for "
+            + "a new take.");
+      return;
+    }
+    this.queueRender("range", left, { range_from: r[0] + 1, range_to: r[1] + 1 });
+  }
+
+  renderPending() {
+    const left = this.outstanding(0, this.doc.segments.length - 1);
+    if (!left) {
+      alert(`Every card already has a ${this.runPass()} clip, or the rest are `
+            + "locked or running.");
+      return;
+    }
+    this.queueRender("next pending", left);
+  }
+
   /* ---- rendering ---- */
 
   render() {
@@ -464,6 +635,35 @@ Every stored ${this.pass} clip is cleared and the timeline goes back to pending.
     });
     if (this.showJson) j.classList.add("on");
     this.bar.append(j);
+
+    // Render controls. ▶ on a card renders that one; shift-click a second
+    // card to select a range.
+    const r = this.rangeSel();
+    if (r) {
+      const sel = button(`▶ Render ${r[0] + 1}–${r[1] + 1}`,
+        `Render the ${this.runPass()} clips still missing in cards ${r[0] + 1} to `
+        + `${r[1] + 1} (${this.outstanding(r[0], r[1])} left). Shift-click `
+        + "another card to change the range; click a card to clear it.",
+        () => this.renderSelected());
+      sel.classList.add("go");
+      this.bar.append(sel);
+    }
+    const pend = button("▶ Render pending",
+      `Render every card that has no ${this.runPass()} clip yet `
+      + `(${this.outstanding(0, n - 1)} left)`, () => this.renderPending());
+    pend.classList.add("go");
+    this.bar.append(pend);
+
+    // What the last run did. Only the first line: the full report is on the
+    // node's `report` output and in the console.
+    if (this.renderNote) {
+      const st = document.createElement("div");
+      st.className = "h3p-status";
+      st.style.flexBasis = "100%";
+      st.textContent = this.renderNote.split("\n").slice(0, 2).join("  ·  ");
+      st.title = this.renderNote;
+      this.bar.append(st);
+    }
   }
 
   renderStrip() {
@@ -482,16 +682,39 @@ Every stored ${this.pass} clip is cleared and the timeline goes back to pending.
       const live = this.live[seg.id] || {};
       const vaultInfo = live._vault?.[this.pass];
       const card = document.createElement("div");
+      const r = this.rangeSel();
+      const inRange = r && i >= r[0] && i <= r[1];
       card.className = "h3p-card" + (i === this.selected ? " sel" : "") +
+        (inRange && i !== this.selected ? " inrange" : "") +
         (live.state === "locked" ? " locked" : "");
-      card.onclick = () => { this.selected = i; this.render(); };
+      // Shift-click is also the browser's "select text to here", so picking a
+      // range painted every card between in blue selection highlight.
+      card.onmousedown = (e) => { if (e.shiftKey) e.preventDefault(); };
+      card.onclick = (e) => {
+        if (e.shiftKey) {
+          window.getSelection?.()?.removeAllRanges();
+          this.rangeTo = i;        // extend from the selected card
+        } else {
+          this.selected = i;
+          this.rangeTo = null;
+        }
+        this.render();
+      };
 
       const head = document.createElement("div");
       head.className = "h3p-head";
       const id = document.createElement("span");
       id.className = "h3p-id";
       id.textContent = `${i + 1}. ${seg.id ?? "?"}`;
-      head.append(id, chip(live.state || "pending"));
+      const play = document.createElement("button");
+      play.className = "h3p-play";
+      play.textContent = "▶";
+      play.title = live._vault?.[this.pass]
+        ? `Render card ${i + 1} again — a new ${this.pass} take`
+        : `Render card ${i + 1}`;
+      play.onclick = (e) => { e.stopPropagation(); this.renderOne(i); };
+      if (live.state === "locked") play.disabled = true;
+      head.append(id, play, chip(live.state || "pending"));
       card.append(head);
 
       const url = thumbUrl(vaultInfo?.thumb);
@@ -645,7 +868,7 @@ Every stored ${this.pass} clip is cleared and the timeline goes back to pending.
       button("Redo", `Clear the stored ${this.pass} clip so it renders again`,
              () => this.mutate(seg.id, "redo")),
       button(live.state === "locked" ? "Unlock" : "Lock",
-             "A locked segment is never claimed by the dispatcher",
+             "A locked segment is never rendered, by ▶ or by Render pending",
              () => this.mutate(seg.id, live.state === "locked" ? "unlock" : "lock")),
     );
     if (live.state === "running") {
@@ -710,7 +933,7 @@ Every stored ${this.pass} clip is cleared and the timeline goes back to pending.
     if (v) bits.push(`${this.pass} take ${v.take} · ${v.width}x${v.height}` +
                      (v.has_audio ? " · audio" : " · silent"));
     note.textContent = bits.join("  ·  ") ||
-      "Not rendered yet — queue the graph once per segment.";
+      "Not rendered yet — press ▶ on the card, or Render pending.";
     this.editor.append(note);
   }
 
@@ -719,6 +942,9 @@ Every stored ${this.pass} clip is cleared and the timeline goes back to pending.
       this.jsonWidget?.inputEl || null;
     if (el) el.style.display = this.showJson ? "" : "none";
     if (this.jsonWidget) {
+      // `hidden` is what layout-sized frontends read; the zero-height
+      // computeSize is for older ones.
+      this.jsonWidget.hidden = !this.showJson;
       this.jsonWidget.computeSize = this.showJson
         ? undefined
         : () => [0, -4];  // collapse the row when hidden
@@ -746,25 +972,27 @@ app.registerExtension({
 
         const widget = this.addDOMWidget("h3p_cards", "div", strip.root,
                                          { serialize: false, hideOnZoom: false });
+        // Saved as an empty value otherwise: frontend 1.59 ignores
+        // options.serialize and reads widget.serialize. That empty value
+        // landed in `render` when the render controls were added after it.
+        widget.serialize = false;
 
         // Take whatever height the node has left after the ordinary widgets,
         // so dragging the node bigger actually shows more. A fixed height is
         // what made this unreadable once a prompt was in it.
         const MIN_BODY = 300;
         const node = this;
-        widget.computeSize = function (width) {
-          let used = 0;
-          for (const w of node.widgets ?? []) {
-            if (w === widget) continue;
-            const h = w.computeSize ? w.computeSize(width)[1]
-                                    : (LiteGraph.NODE_WIDGET_HEIGHT ?? 20);
-            used += Math.max(0, h) + 4;
-          }
-          const slots = Math.max(node.inputs?.length ?? 0,
-                                 node.outputs?.length ?? 0);
-          const chrome = (LiteGraph.NODE_SLOT_HEIGHT ?? 20) * slots + 30;
-          return [width, Math.max(MIN_BODY, node.size[1] - used - chrome)];
-        };
+        if (typeof widget.computeLayoutSize === "function") {
+          // Declare only the minimum; the frontend hands this row whatever
+          // height the node has left, growing AND shrinking with the node.
+          // The old computeSize said "all the space below me", and the
+          // frontend also reads computeSize as the node's minimum height, so
+          // every drag raised the floor and the node could never shrink back.
+          widget.computeLayoutSize = () => ({ minHeight: MIN_BODY, minWidth: 440 });
+        } else {
+          // Older frontends without layout sizing: a fixed, honest minimum.
+          widget.computeSize = (width) => [width, MIN_BODY];
+        }
 
         const minH = MIN_BODY + 190;
         this.size = [Math.max(this.size[0], 640), Math.max(this.size[1], minH)];
@@ -778,6 +1006,20 @@ app.registerExtension({
       } catch (e) {
         console.error("[H3Planner] card strip failed, JSON widget still works", e);
       }
+      try {
+        const renderW = this.widgets?.find((w) => w.name === "render");
+        if (renderW) {
+          const cb = renderW.callback;
+          renderW.callback = (...args) => {
+            const out = cb?.apply(renderW, args);
+            applyRenderMode(this);
+            return out;
+          };
+        }
+        applyRenderMode(this);
+      } catch (e) {
+        console.error("[H3Planner] render controls failed; they still work", e);
+      }
       return r;
     };
 
@@ -790,6 +1032,7 @@ app.registerExtension({
           this.h3pStrip?.read();
           this.h3pStrip?.render();
           this.h3pStrip?.refresh();
+          applyRenderMode(this);   // a loaded workflow sets `render` late
         } catch (e) {}
       }, 60);
       return r;
@@ -822,6 +1065,9 @@ app.registerExtension({
     });
     api.addEventListener("execution_success", refreshAll);
     api.addEventListener("execution_error", refreshAll);
+    // The run leaves the server's queue just after this event, and only then
+    // is its clip given back.
+    api.addEventListener("execution_interrupted", () => setTimeout(refreshAll, 600));
 
     api.addEventListener("executed", (event) => {
       const payload = event?.detail?.output?.h3_timeline?.[0];
@@ -829,7 +1075,8 @@ app.registerExtension({
       if (payload && target?.h3pStrip) {
         target.h3pStrip.adopt(payload.authored, payload.from_input,
                               payload.project, payload.pass,
-                              payload.width, payload.height);
+                              payload.width, payload.height, payload.render);
+        target.h3pStrip.renderBar();
       }
       for (const node of app.graph?._nodes ?? []) {
         if (node.h3pStrip && node !== target) node.h3pStrip.refresh();

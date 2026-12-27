@@ -13,6 +13,12 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Never the user's folders. Under ComfyUI's embedded Python folder_paths
+# imports, paths.py then resolves to the REAL output directory, and every test
+# project was written into ComfyUI/output/h3_planner beside the user's own.
+# Blocking the import makes paths.py fall back to the throwaway home folder.
+sys.modules["folder_paths"] = None
+
 from h3_planner import ladder, resolution, store  # noqa: E402
 
 FAILED = []

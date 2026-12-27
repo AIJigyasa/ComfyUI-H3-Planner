@@ -15,9 +15,10 @@ Your checkpoint, LoRA, sigmas and latent upscaler stay exactly as they are.
   treatment into segments with no model at all; the **Beat Map** lays a music
   video's cuts on the actual bar lines of the track.
 - **Cast** it on the **Cast Board**, which uploads references into the node and
-  tags them `<Subject N>`, `<Picture N>`, `<Audio N>`, `<Video N>` for you.
-- **Render** one segment per queue run with the **Shot Dispatcher**, **Track
-  Slice**, **Pass Gate** and **Vault Write**, with draft and upscaled final
+  tags them `<Picture N>`, `<Audio N>`, `<Video N>` for you; the people and
+  objects inside the pictures become `<Subject N>`.
+- **Render** one segment per queue run with the **Timeline**, **Shot
+  Outputs**, **Track Slice**, **Pass Gate** and **Vault Write**, with draft and upscaled final
   passes kept separately.
 - **Review and fix** on the **Timeline** card strip, including rewriting one
   shot from a plain-English note without re-planning the rest.
@@ -104,9 +105,9 @@ left:
 
 | Remove | Replace with |
 |---|---|
-| Float (Duration) | `H3 Shot Dispatcher` → `length` |
-| Math Expression (the `% 17` one) | the dispatcher does this, and records it |
-| the per-clip prompt creator | `H3 Timeline` → dispatcher → `prompt` |
+| Float (Duration) | `H3 Timeline` → `H3 Shot Outputs` → `length` |
+| Math Expression (the `% 17` one) | the Timeline does this, and records it |
+| the per-clip prompt creator | `H3 Timeline` → `H3 Shot Outputs` → `prompt` |
 
 Everything from `MiniMaxH3ReferenceToVideo` rightward is untouched.
 
@@ -115,7 +116,7 @@ H3 Project ─┬─────────────────────
             │                                             │
 H3 Cast Board ──► image_1..8 ──► ImageResizeKJv2 ──► ref_images.ref_image_N
             │                                             │
-            └─► H3 Timeline ──► H3 Shot Dispatcher ──┬──► prompt
+            └─► H3 Timeline ─shot─► H3 Shot Outputs ─┬──► prompt
                                                      ├──► length
                                                      ├──► width / height
                                                      ├──► seed        → RandomNoise (base)
@@ -129,7 +130,7 @@ H3 Cast Board ──► image_1..8 ──► ImageResizeKJv2 ──► ref_image
    H3 Project + H3 Timeline ──► H3 Stitch Timeline ──► final mp4
 ```
 
-The `shot` output is the important wire: route it **around** your sampler into
+The Timeline's `shot` output is the important wire: route it **around** your sampler into
 Vault Write. It carries segment id, pass, take and seed past the sampler, so the
 vault knows what it is receiving without your subgraph knowing timelines exist.
 
@@ -189,10 +190,23 @@ If a different VAE or LoRA changes the rule, `frame_modulus` / `frame_remainder`
 
 ## Nodes
 
+<p align="center">
+  <img src="docs/images/nodes-core.png" width="900"
+       alt="H3 Project, H3 Cast Board and H3 Timeline">
+  <br><em>The core: Project, Cast Board and the Timeline card strip.</em>
+</p>
+
+<p align="center">
+  <img src="docs/images/nodes-planning-and-render.png" width="900"
+       alt="H3 Segment Prompter, Story Planner, Segment Slicer, Beat Map, Track Slice, Pass Gate, Vault Write and Stitch Timeline">
+  <br><em>Planning (Segment Prompter, Story Planner, Segment Slicer, Beat Map) and
+  rendering (Track Slice, Pass Gate, Vault Write, Stitch Timeline).</em>
+</p>
+
 ### H3 Project
 Everything global: fps, aspect, draft/final megapixels, alignment, base seed, the
 ladder, and the stale-run timeout. Its `render_pass` (`draft`, `final`,
-`one_go`) is what the Pass Gate reads. The Shot Dispatcher outputs `width`/`height`
+`one_go`) is what the Pass Gate reads. H3 Shot Outputs gives `width`/`height`
 for the base sample, so `ResolutionSelector` is optional. The `report` output
 prints the whole ladder —
 read it once and you will know exactly what lengths you can ask for.
@@ -227,8 +241,24 @@ the tags *and* moves the wired outputs with them — which is what keeps a
 prompt's `<Subject 2>` pointing at the slot it was written for. **Copy tags**
 puts the whole block on the clipboard.
 
-Outputs: `cast`, `image_1`…`image_8`, `audio_1`…`audio_4`, `video_1`…`video_4`,
-`report`. A card past the last slot of its kind is left out of the cast and
+The strip at the top lists every reference that is switched on; click one to copy
+its tag. Switched-off cards shrink to a tray under their section: click one to
+bring it back, or drag it into place. A section with nothing in it folds away.
+
+The board has three sections: images, videos, audio. A dropped file goes to its
+own section wherever it lands, and cards are dragged to reorder within it. Audio
+and video cards play on the board, trim with two handles on the waveform, and
+run at 0.5x to 2x with the pitch kept; the node sends out exactly that part at
+that speed. Reference video goes out at 24 fps, up to 15 seconds.
+
+**Use sound** on a video card (off by default) sends its sound out of
+`video_audio_N`, directly under `video_N`. Connect the pair to `ref_video_N` and
+`ref_video_audio_N` on the H3 sampler. The sampler numbers a video's sound before
+standalone audio, so the board does too: with one in use, the first audio card
+becomes `<Audio 2>`.
+
+Outputs: `cast`, `image_1`…`image_8`, `audio_1`…`audio_4`, then `video_1`,
+`video_audio_1` … `video_4`, `video_audio_4`, `report`. A card past the last slot of its kind is left out of the cast and
 named in the report, rather than tagged with nothing behind it.
 
 ### H3 Story Planner
@@ -241,6 +271,12 @@ Everything a model is unreliable at is enforced in code afterwards:
 
 - **Runtime.** `total_seconds` is a constraint. Segment lengths snap to real
   ladder rungs and the count is fitted so the plan adds up to what you asked.
+- **Pacing.** `min_shot_seconds` (default 1.5) sets the shortest *shot*: one
+  camera view between two cuts. The director plans the piece shot by shot, each
+  with its own length; code makes them add up to `total_seconds`, packs them
+  into clips of `min`/`max_segment_seconds`, and pins every cut in the prompt
+  to its planned time. One clip holds up to six shots and one speaker. Shots
+  that cannot fit are named in the report. `0` plans whole clips instead.
 - **One continuous piece.** Every segment's `summary` states the same location,
   time of day and light in identical words, which part it is, and what it opens
   and closes on. A shot that ignores where the previous clip ended is given that
@@ -266,6 +302,16 @@ who in the brief, for example *"use `<audio 1>` for the man and `<audio 2>` for
 the woman"*. The report shows the casting and each voice's line count, and warns
 when the role contradicts the brief.
 
+**Skipping it.** `planner` (last setting) has three positions. `plan` writes the
+story. `use saved plan` makes no AI call and goes straight to rendering this
+project's last plan. `off` skips the node, and the H3 Timeline uses the cards it
+already has. H3 Vault Write has `save_clip` and H3 Stitch has `join_clips` to
+switch those off the same way.
+
+**Cancelling.** Cancel ends a planner that is waiting for a model within about a
+second, and a cancelled clip goes back to pending at once. While it waits, the
+node shows what it is waiting for.
+
 With `reuse_existing` on, re-queueing with nothing changed costs no model calls. `chain_first_frames`
 additionally hands each clip's last frame to the next clip inside a scene.
 
@@ -284,6 +330,30 @@ own shots, with the clock rebased to that segment's zero.
 Wire the Beat Map's `cuts` in and the boundaries come from the music instead:
 shots land in whichever cut their timestamp falls into, and any shot outside
 every cut is named in the report.
+
+### Sung and instrumental clips
+
+`performed on camera` describes the song, not every clip of it. When the
+treatment comes from the **H3 Full-Reference Video Prompt Creator** with the
+song connected, its `overall_soundscape` ends with a vocal timeline:
+
+```
+Vocal timeline of <Audio 1>: 00:00.000-00:25.300 instrumental; 00:25.300-00:27.100 vocals; ...
+```
+
+The Segment Slicer and Segment Prompter read it, and each clip takes its own
+state from its window in the song:
+
+- **instrumental** — every sentence showing someone sing, rap or lip-sync is
+  removed, the soundscape says the passage is instrumental, and the description
+  ends by saying nobody sings and every mouth stays closed. The Prompter also
+  gives that clip instrumental guidance instead of the performed-on-camera rules.
+- **sung** — handled exactly as before.
+- **mixed** — the clip is told when, on its own clock, the vocal runs.
+
+The report shows the state on each row. With no timeline in the treatment every
+clip follows `audio_role` alone, as before, and the report says what that risks.
+Refine keeps a clip's state when you revise it.
 
 ### H3 Beat Map
 For music videos. Finds the tempo, the bar lines and the biggest energy rises in
@@ -359,8 +429,8 @@ everything already rendered keeps its clips. That is what makes it safe to keep
 tweaking mid-render. It also warns when a prompt cites `<Subject 4>` and the cast
 has three images, or when a duration will not fit the ladder.
 
-### H3 Shot Dispatcher
-Claims one segment per run and emits the primitives above.
+**Rendering.** With `shot` wired, each queue run claims one segment. `render`
+picks which: next pending, one segment, a range, or failed only.
 
 A segment is *outstanding for a pass* when it is not locked, not running, and has
 no stored clip for that pass. Claiming is idempotent, so:
@@ -374,7 +444,10 @@ no stored clip for that pass. Claiming is idempotent, so:
 When nothing is outstanding, the sampler branch is execution-blocked rather than
 erroring, so a run with nothing to do finishes clean.
 
-Modes: `next_pending`, `manual_index`, `range`, `failed_only`.
+### H3 Shot Outputs
+Takes the Timeline's `shot` and gives the sampler its values: `prompt`,
+`length`, `width`, `height`, `fps`, `seed`, `refine_seed`, `first_frame` and
+`info`.
 
 ### H3 Track Slice
 The window of your reference track that belongs to this segment. Slices

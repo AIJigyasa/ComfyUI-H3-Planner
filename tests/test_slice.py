@@ -15,6 +15,12 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Never the user's folders. Under ComfyUI's embedded Python folder_paths
+# imports, paths.py then resolves to the REAL output directory, and every test
+# project was written into ComfyUI/output/h3_planner beside the user's own.
+# Blocking the import makes paths.py fall back to the throwaway home folder.
+sys.modules["folder_paths"] = None
+
 WORK = tempfile.mkdtemp(prefix="h3slice_")
 os.environ["USERPROFILE"] = os.environ["HOME"] = WORK
 
@@ -239,6 +245,26 @@ try:
     ok("and the report says it was left alone", "locked, left alone" in rep_c)
     ok("while the others were still written",
        c1["segments"][1]["prompt"]["summary"] != "LOCKED CONTENT")
+
+    # The user's crash: a locked segment whose saved prompt is plain text,
+    # typed on a card. Reading it with .get() stopped the whole run.
+    saved = store.load(p5["timeline_path"])
+    saved["segments"][0]["state"] = store.LOCKED
+    saved["segments"][0]["prompt"] = "[Shot 1] typed on the card by hand."
+    store.save(p5["timeline_path"], saved)
+    try:
+        t_text, rep_t = node.slice_treatment(
+            p5, TREATMENT, 10.0, 2, 2.0, "performed on camera", True, cast=CAST)
+        ok("a locked plain-text prompt no longer crashes the Slicer", True)
+        check("and it is kept exactly as typed",
+              t_text["segments"][0]["prompt"],
+              "[Shot 1] typed on the card by hand.")
+    except AttributeError as ex:
+        ok("a locked plain-text prompt no longer crashes the Slicer", False,
+           str(ex))
+    saved = store.load(p5["timeline_path"])
+    saved["segments"][0]["state"] = store.PENDING
+    store.save(p5["timeline_path"], saved)
 
     # The two sound sections are deliberately NOT the treatment's, because a
     # supplied track already contains every sound. Silently swapping them read

@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 
+from . import live
+
 VERSION = 1
 
 PENDING = "pending"
@@ -70,6 +72,13 @@ def spec_hash(segment):
     payload = {k: segment.get(k) for k in SPEC_FIELDS}
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False,
                       default=str).encode("utf-8")
+    return hashlib.sha1(blob).hexdigest()[:16]
+
+
+def prompt_hash(prompt):
+    """A stable fingerprint of a prompt, whether text or six sections."""
+    blob = json.dumps(prompt if prompt is not None else "", sort_keys=True,
+                      ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:16]
 
 
@@ -145,9 +154,17 @@ def normalize_segment(raw, index, project):
         # and the prose call used to hardcode the first subject and (S1), so
         # only one of them could ever speak.
         "speaker": str(raw.get("speaker", "")),
+        # The planned shots inside this clip, each with its start and length.
+        # Written by the Story Planner when min_shot_seconds is on.
+        "shots": [dict(x) for x in (raw.get("shots") or [])
+                  if isinstance(x, dict)],
         # The last plain-English note used to refine this shot, kept so
         # the card can show what was asked for.
         "refine_note": str(raw.get("refine_note", "")),
+        # The prompt as the planner last delivered it. Comparing the card
+        # against it is the only way to tell a refine or a hand edit from a
+        # stale copy, so an edit can survive the planner re-running upstream.
+        "planned_prompt_hash": str(raw.get("planned_prompt_hash", "")),
         # What the splitter cut this segment from: the source shots with their
         # timestamps rebased to zero. Read by the prompter, ignored by everyone
         # else, and outside SPEC_FIELDS because the prompt it produces is what
@@ -160,6 +177,7 @@ def normalize_segment(raw, index, project):
         "render_frames": None,
         "render_duration": None,
         "claimed_at": None,
+        "claimed_by": None,
         "last_error": "",
     }
     if raw.get("locked"):
@@ -235,8 +253,8 @@ def merge(existing, fresh):
         # the caller recomputes them from the current fps and ladder just
         # before merging, and copying the old values back put segments on disk
         # claiming a 6.583s render against an 8.000s plan.
-        for key in ("state", "take", "clips", "claimed_at", "last_error",
-                    "chosen", "prompt_fingerprint"):
+        for key in ("state", "take", "clips", "claimed_at", "claimed_by",
+                    "last_error", "chosen", "prompt_fingerprint"):
             if key in prev:
                 seg[key] = prev[key]
         if seg.get("state") == RUNNING:
@@ -267,6 +285,42 @@ def remember_backend(context, values):
     context["backend"] = {k: values.get(k) for k in BACKEND_FIELDS
                           if values.get(k) is not None}
     return context
+
+
+def writer(values):
+    """Which model writes the prompts: "provider | model", or "" if unknown.
+
+    Only the fields that pick the model. The URL, temperature and timeouts
+    change how it is reached, not who writes, and must not force a replan.
+    """
+    values = values or {}
+    provider = values.get("provider") or ""
+    if not provider:
+        return ""
+    if provider.startswith("Ollama"):
+        model = values.get("ollama_model") or ""
+    elif provider.startswith("Built-in"):
+        model = ""
+    else:
+        model = values.get("api_model") or ""
+    return "%s | %s" % (provider, model.strip()) if model.strip() else provider
+
+
+def writer_changed(timeline_path, values):
+    """(old, new) when the saved timeline was written by another model, else None.
+
+    The reuse checks fingerprint the idea, cast and cut but not the model, so
+    choosing qwen3.5-fable after a run with qwen3-vl printed "unchanged since
+    the last plan" and handed back qwen3-vl's prompts. A timeline written
+    before the backend was recorded has no writer and is left alone rather
+    than replanned out from under its rendered clips.
+    """
+    saved = load(timeline_path) or {}
+    old = writer((saved.get("context") or {}).get("backend"))
+    new = writer(values)
+    if old and new and old != new:
+        return old, new
+    return None
 
 def _now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
@@ -372,9 +426,73 @@ def sweep_stale(timeline, stale_seconds):
         if now - float(claimed) > stale_seconds:
             seg["state"] = PENDING
             seg["claimed_at"] = None
+            seg["claimed_by"] = None
             seg["last_error"] = "run did not complete; reclaimed after timeout"
             revived.append(seg["id"])
     return revived
+
+
+def free_dead(timeline):
+    """Return segments whose run was cancelled or crashed to PENDING.
+
+    A cancelled run left its segment on `running` for stale_minutes, so the
+    next queues skipped it, took the following ones, and ended on "nothing to
+    render" with clips missing.
+    """
+    freed = []
+    for seg in timeline["segments"]:
+        if seg.get("state") == RUNNING and live.is_dead(seg.get("claimed_by")):
+            _let_go(seg)
+            seg["last_error"] = ("the last render did not finish (cancelled "
+                                 "or an error); queue again to render it")
+            freed.append(seg["id"])
+    return freed
+
+
+def _let_go(seg):
+    # A second take that was cancelled still has nothing for its own pass,
+    # but a clip of the other pass is real and stays usable.
+    clips = seg.get("clips") or {}
+    seg["state"] = next((p for p in ("final", "draft") if clips.get(p)),
+                        PENDING)
+    seg["claimed_at"] = None
+    seg["claimed_by"] = None
+
+
+def load_live(path):
+    """load(), with dead claims released on disk first."""
+    timeline = load(path)
+    if timeline is None or not any(
+            s.get("state") == RUNNING and live.is_dead(s.get("claimed_by"))
+            for s in timeline["segments"]):
+        return timeline
+    with _lock_for(path):
+        timeline = load(path)
+        if timeline is not None:
+            freed = free_dead(timeline)
+            if freed:
+                save(path, timeline)
+                print("[H3Planner] the run rendering %s ended without a clip: "
+                      "back to pending" % ", ".join(freed))
+    return timeline
+
+
+def release(path, seg_id):
+    """Give a claimed segment back without a clip."""
+    with _lock_for(path):
+        timeline = load(path)
+        seg = find(timeline, seg_id) if timeline else None
+        if seg is not None and seg.get("state") == RUNNING:
+            _let_go(seg)
+            save(path, timeline)
+        return timeline
+
+
+def same_plan(a, b):
+    """Whether two timelines hold the same segments with the same specs."""
+    def key(t):
+        return [(s["id"], s.get("spec_hash")) for s in t["segments"]]
+    return bool(a and b) and key(a) == key(b)
 
 
 def select(timeline, pass_name, mode="next_pending", index=0,
@@ -445,6 +563,7 @@ def claim(path, seg_id, pass_name, force=False, render_frames=None,
             seg["take"] = int(seg.get("take", 0)) + 1
         seg["state"] = RUNNING
         seg["claimed_at"] = time.time()
+        seg["claimed_by"] = live.owner()
         seg["last_error"] = ""
         if render_frames is not None:
             seg["render_frames"] = int(render_frames)
@@ -479,6 +598,7 @@ def complete(path, seg_id, pass_name, clip, frames=None, duration=None):
         # pick the better of the two rather than whichever landed last.
         seg["chosen"] = ("final" if seg["clips"].get("final") else pass_name)
         seg["claimed_at"] = None
+        seg["claimed_by"] = None
         seg["last_error"] = ""
         if frames is not None:
             seg["render_frames"] = int(frames)
@@ -499,6 +619,7 @@ def fail(path, seg_id, message):
             return timeline
         seg["state"] = FAILED
         seg["claimed_at"] = None
+        seg["claimed_by"] = None
         seg["last_error"] = str(message)[:500]
         save(path, timeline)
         return timeline
@@ -563,6 +684,7 @@ def unstick(timeline):
         if seg.get("state") == RUNNING:
             seg["state"] = PENDING
             seg["claimed_at"] = None
+            seg["claimed_by"] = None
             freed.append(seg["id"])
     return freed
 

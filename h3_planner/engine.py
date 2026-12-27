@@ -11,8 +11,11 @@ still loads and says plainly what is missing.
 
 import importlib.util
 import os
+import re
 import sys
 import time
+
+from . import live
 
 MODULE_FILE = "h3_prompt_creator.py"
 _cache = None  # None = not looked yet, False = looked and absent
@@ -140,12 +143,70 @@ def json_schema(properties, required):
     return require()._json_schema(properties, required)
 
 
+# A cloud API that is busy or rate limited answers 429 or 503, and says how
+# long to wait. The provider gives up at once, so on the Gemini free tier (20
+# requests) four of nine segments came back empty, and the plan failed on a
+# single "high demand" 503.
+_BUSY_RE = re.compile(r"HTTP (?:429|500|502|503|504)\b|RESOURCE_EXHAUSTED|"
+                      r"UNAVAILABLE|high demand|overloaded|rate.?limit",
+                      re.IGNORECASE)
+_RETRY_IN_RE = re.compile(r"retry in\s*([\d.]+)\s*s", re.IGNORECASE)
+_PER_DAY_RE = re.compile(r"PerDay|per day|daily", re.IGNORECASE)
+_MESSAGE_RE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
+RETRY_WAITS = (15, 30, 60)      # when the API gives no hint of its own
+MAX_WAIT = 90
+
+
+def short_error(ex):
+    """One readable line from a provider error that carries a JSON body."""
+    text = str(ex)
+    head = text.split("{", 1)[0].strip().rstrip(":")
+    match = _MESSAGE_RE.search(text)
+    if not match:
+        return " ".join(text.split())[:300]
+    message = match.group(1).replace("\\n", " ").replace('\\"', '"')
+    message = " ".join(message.split())
+    return ("%s: %s" % (head, message) if head else message)[:300]
+
+
 def generate(cfg, system, user, schema, required_keys=(), min_words=0,
-             images=None):
-    """One structured generation. Returns (obj_or_None, note)."""
-    return require()._generate_with_provider(
-        cfg, system, user, images or [], schema,
-        required_keys=required_keys, min_words=min_words)
+             images=None, sleep=time.sleep):
+    """One structured generation. Returns (obj_or_None, note).
+
+    Waits and retries when the provider is busy or rate limited, and stops at
+    once, saying why, when a daily quota is used up: no wait would help.
+    """
+    provider = str(getattr(cfg, "provider", "") or "the model")
+    for attempt in range(len(RETRY_WAITS) + 1):
+        try:
+            return live.call(
+                lambda: require()._generate_with_provider(
+                    cfg, system, user, images or [], schema,
+                    required_keys=required_keys, min_words=min_words),
+                "waiting for %s" % provider)
+        except Exception as ex:
+            text = str(ex)
+            if not _BUSY_RE.search(text):
+                raise
+            if _PER_DAY_RE.search(text):
+                raise RuntimeError(
+                    "%s — the daily quota is used up, so waiting will not "
+                    "help. Try again tomorrow, use a key with billing on, or "
+                    "switch the provider to Ollama (Local)."
+                    % short_error(ex)) from ex
+            if attempt == len(RETRY_WAITS):
+                raise RuntimeError(
+                    "%s — still busy after %d tries. Run again later, or "
+                    "switch the provider to Ollama (Local)."
+                    % (short_error(ex), attempt + 1)) from ex
+            hint = _RETRY_IN_RE.search(text)
+            wait = (min(MAX_WAIT, float(hint.group(1)) + 1) if hint
+                    else RETRY_WAITS[attempt])
+            print("[H3Planner] %s — waiting %.0fs, then try %d of %d"
+                  % (short_error(ex)[:160], wait, attempt + 2,
+                     len(RETRY_WAITS) + 1))
+            live.wait(wait, "%s is busy, try %d of %d"
+                      % (provider, attempt + 2, len(RETRY_WAITS) + 1), sleep)
 
 
 def image_b64(path):

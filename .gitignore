@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+_smoke/
+
+# virtual environments and editors
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+
+# left behind by `comfy node publish`
+.ruff_cache/
+node.zip

@@ -152,14 +152,19 @@ def trim_args(start, end):
     return args
 
 
-def load_audio_file(path, sample_rate=44100, start=0.0, end=None):
+def load_audio_file(path, sample_rate=44100, start=0.0, end=None, speed=1.0):
     """Decode any audio (or a video's audio track) into ComfyUI's AUDIO dict.
 
     Goes through ffmpeg rather than torchaudio so the pack keeps its promise of
     no pip dependencies, and so mp3/m4a work the same as wav.
+
+    ``speed`` keeps the pitch (atempo), so a voice played at 1.25x is a faster
+    voice and not a higher one. The trim is in the file's own seconds; the
+    speed applies to what the trim kept.
     """
     import torch
-    cmd = [ffmpeg_bin()] + trim_args(start, end) + ["-i", path, "-vn",
+    tempo = ["-af", "atempo=%.4f" % speed] if speed != 1.0 else []
+    cmd = [ffmpeg_bin()] + trim_args(start, end) + ["-i", path, "-vn"] + tempo + [
            "-f", "f32le", "-acodec", "pcm_f32le",
            "-ac", "2", "-ar", str(int(sample_rate)), "-"]
     handle, log = _stderr_file()
@@ -283,6 +288,43 @@ def probe_size(path):
         % (os.path.basename(path), text[-400:]))
 
 
+def probe_media(path):
+    """{"duration": seconds or None, "has_audio": bool}, off ffmpeg's banner."""
+    handle, log = _stderr_file()
+    proc = subprocess.Popen([ffmpeg_bin(), "-hide_banner", "-i", path],
+                            stdout=subprocess.DEVNULL, stderr=handle)
+    _code, text = _wait(proc, 60.0, "probing %s" % path, handle, log)
+    found = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    seconds = None
+    if found:
+        h, m, s = found.groups()
+        seconds = int(h) * 3600 + int(m) * 60 + float(s)
+    return {"duration": seconds,
+            "has_audio": bool(re.search(r"Stream #.*: Audio:", text))}
+
+
+def audio_peaks(path, bins=300):
+    """``bins`` loudness values from 0 to 1, for drawing a waveform.
+
+    8 kHz mono is plenty for a picture a few hundred pixels wide and keeps a
+    ten-minute track to a few megabytes.
+    """
+    cmd = [ffmpeg_bin(), "-i", path, "-vn", "-f", "s16le", "-ac", "1",
+           "-ar", "8000", "-"]
+    handle, log = _stderr_file()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=handle)
+    raw = proc.stdout.read()
+    _wait(proc, 300.0, "reading the waveform of %s" % path, handle, log)
+    pcm = np.abs(np.frombuffer(raw[:len(raw) // 2 * 2],
+                               dtype="<i2").astype(np.float32))
+    if not len(pcm):
+        return []
+    peaks = [float(part.max()) if len(part) else 0.0
+             for part in np.array_split(pcm, bins)]
+    top = max(peaks) or 1.0
+    return [round(p / top, 3) for p in peaks]
+
+
 # A reference video is conditioning, not footage: H3 wants a couple of seconds
 # and downscales anyway. Decoding a 30s 1080p file whole is 5 GB of float
 # tensor, which is a hang rather than a reference.
@@ -290,20 +332,38 @@ REF_VIDEO_SECONDS = 15.0
 REF_VIDEO_SHORT_EDGE = 512
 
 
+# The H3 sampler reads a reference video as 24 frames a second whatever the
+# file was. Handing over a 30 fps file's own frames played it at 0.8x, and its
+# soundtrack, which has a real sample rate, ran ahead of the picture.
+REF_VIDEO_FPS = 24
+
+
+def kept_video_end(start, end, speed=1.0, max_seconds=REF_VIDEO_SECONDS):
+    """Where a reference video stops, in the file's own seconds.
+
+    One function for the frames and the soundtrack: the cap has to land on the
+    same moment in both or the sound outlasts the picture.
+    """
+    start = max(0.0, float(start or 0.0))
+    capped = start + float(max_seconds) * float(speed)
+    return min(float(end), capped) if end else capped
+
+
 def decode_video(path, max_seconds=REF_VIDEO_SECONDS,
-                 short_edge=REF_VIDEO_SHORT_EDGE, start=0.0, end=None):
-    """A reference video as IMAGE frames, capped in length and in size."""
+                 short_edge=REF_VIDEO_SHORT_EDGE, start=0.0, end=None,
+                 speed=1.0):
+    """A reference video as 24 fps IMAGE frames, capped in length and size."""
     width, height = probe_size(path)
     scale = min(1.0, float(short_edge) / max(1, min(width, height)))
     out_w = max(2, int(round(width * scale)) // 2 * 2)
     out_h = max(2, int(round(height * scale)) // 2 * 2)
     # The cap is a backstop, not the trim: an untrimmed card still must not
     # decode a four-minute file into memory.
-    span = (float(end) - max(0.0, float(start or 0.0))) if end else None
-    keep = min(float(max_seconds), span) if span else float(max_seconds)
-    cmd = ([ffmpeg_bin()] + trim_args(start, None)
-           + ["-t", "%.3f" % keep, "-i", path,
-              "-vf", "scale=%d:%d" % (out_w, out_h),
+    stop = kept_video_end(start, end, speed, max_seconds)
+    cmd = ([ffmpeg_bin()] + trim_args(start, stop)
+           + ["-i", path,
+              "-vf", "setpts=(PTS-STARTPTS)/%.4f,fps=%d,scale=%d:%d"
+              % (speed, REF_VIDEO_FPS, out_w, out_h),
               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
     handle, log = _stderr_file()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=handle)
@@ -357,6 +417,38 @@ def write_thumbnail(images, path, max_width=384, quality=80):
 # assembly
 # --------------------------------------------------------------------------
 
+def frame_plan(durations, fps, available=None):
+    """How many whole frames each clip keeps, against a running clock.
+
+    A clip can only be cut on a frame boundary, and cutting each one on its
+    own always rounds the same way: `trim=end=5.931` at 24 fps keeps the frame
+    that STARTS at 5.917 and so runs to 5.958. That is 27 ms of extra picture,
+    per cut, never repaid. Fifteen cuts of a real 86-second music video came
+    out at 2073 frames where the song is 2064, the audio drifting a third of a
+    second late by the end, and a stitch with the original track laid over it
+    had its last 9 frames chopped by -shortest instead.
+
+    Rounding each boundary's POSITION on the timeline, not each clip's length,
+    keeps every cut within half a frame of where the plan put it and makes the
+    total exactly round(total * fps). The error cannot build up because each
+    clip's frames are measured from the true musical time, not from the end of
+    the previous clip's rounding.
+    """
+    fps = float(fps)
+    plan, clock, placed = [], 0.0, 0
+    for i, dur in enumerate(durations):
+        clock += max(0.0, float(dur))
+        edge = int(round(clock * fps))
+        count = max(1, edge - placed)
+        if available is not None and available[i]:
+            # A clip shorter than its plan cannot supply the frames; the
+            # stitcher already reports that as OUT OF SYNC.
+            count = min(count, int(available[i]))
+        plan.append(count)
+        placed += count
+    return plan
+
+
 def concat_trimmed(clips, out_path, fps, width, height,
                    sample_rate=48000, crf=18, include_audio=True):
     """Trim each clip to its planned duration and join them.
@@ -381,22 +473,29 @@ def concat_trimmed(clips, out_path, fps, width, height,
         cmd += ["-f", "lavfi", "-t", "1",
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=%d" % sample_rate]
 
+    counts = frame_plan([c["duration"] for c in clips], fps,
+                        [c.get("frames") for c in clips])
     parts, labels = [], []
     for i, clip in enumerate(clips):
-        dur = float(clip["duration"])
+        frames = counts[i]
+        # The audio is cut to exactly the picture's length. Two different
+        # lengths per segment make the concat filter pad the shorter stream
+        # with silence, which is what walked the sound out of sync.
+        dur = frames / float(fps)
         parts.append(
-            "[%d:v]trim=end=%.6f,setpts=PTS-STARTPTS,"
+            "[%d:v]trim=end_frame=%d,setpts=PTS-STARTPTS,"
             "scale=%d:%d:force_original_aspect_ratio=decrease,"
             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%s[v%d]"
-            % (i, dur, width, height, width, height, fps, i))
+            % (i, frames, width, height, width, height, fps, i))
         labels.append("[v%d]" % i)
         if not want_audio:
             continue
         if clip.get("has_audio"):
             parts.append(
-                "[%d:a]atrim=end=%.6f,asetpts=PTS-STARTPTS,"
-                "aresample=%d,aformat=channel_layouts=stereo[a%d]"
-                % (i, dur, sample_rate, i))
+                "[%d:a]atrim=start=0:end=%.6f,asetpts=PTS-STARTPTS,"
+                "aresample=%d,apad,atrim=end=%.6f,"
+                "aformat=channel_layouts=stereo[a%d]"
+                % (i, dur, sample_rate, dur, i))
         else:
             parts.append(
                 "[%d:a]atrim=end=%.6f,asetpts=PTS-STARTPTS,"

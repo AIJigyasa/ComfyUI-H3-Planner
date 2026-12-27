@@ -3,7 +3,7 @@
 A multi-segment timeline pack for MiniMax H3. One idea in, a finished multi-minute
 video out: ads, music videos, short films, product films.
 
-Status: **spine built** — Project, Cast Board, Timeline, Dispatcher, Track Slice,
+Status: **spine built** — Project, Cast Board, Timeline, Shot Outputs, Track Slice,
 Vault Write, Stitch are implemented and tested. Planner (§4), Continuity Pass
 and the timeline UI (§5) are next. Sections below that are still design.
 
@@ -29,7 +29,7 @@ So "shot" means two different things and the data model has to keep them apart:
 | Term | What it is | Who owns it |
 |---|---|---|
 | **Beat** | a story unit — hook, reveal, CTA | Story Planner |
-| **Segment** | **one generation** — one H3 prompt, ≤ 15 s, one vault clip | Timeline / Dispatcher |
+| **Segment** | **one generation** — one H3 prompt, ≤ 15 s, one vault clip | Timeline |
 | **Shot** | `[Shot N]` cut *inside* a segment's prompt | the H3 prompt itself |
 
 Everything in this pack is **segment**-addressed. When the UI says "Shot 3" to the
@@ -97,7 +97,7 @@ Two rules that make the whole pack behave:
 ComfyUI runs a DAG once per queue press. Three ways to get a loop; the pack uses
 the first and offers the third.
 
-1. **Per-run cursor (core).** `H3 Shot Dispatcher` emits one segment per queue run.
+1. **Per-run cursor (core).** `H3 Timeline` emits one segment per queue run.
    You queue with batch count = segment count, or press Queue N times. Works on
    every ComfyUI version, no execution-inversion nodes. Your `Video Gateway`
    already proves the pattern.
@@ -113,10 +113,10 @@ costs the same VRAM as a 15 s one.
 ### 2.1 The cursor is a state machine, not a counter
 
 A counter is wrong, and this is the detail that decides whether the pack survives a
-real render. **The dispatcher cannot know whether the run succeeded** — it finishes
+real render. **The Timeline cannot know whether the run succeeded** — it finishes
 executing long before the sampler does. So the advance is driven from the *far* end:
 
-- **Dispatcher**, at run start: claim the first segment whose `state == pending`,
+- **Timeline**, at run start: claim the first segment whose `state == pending`,
   mark it `running`, stamp `claimed_at`, emit it.
 - **Vault Write**, at run end: write the clip, set `state` to `draft` or `final`,
   record the clip id and take number.
@@ -129,7 +129,7 @@ extra 28 no-op instead of re-rendering; interrupt mid-render, edit two prompts i
 the timeline UI, resume, and only those two are pending; nothing is ever rendered
 twice or skipped.
 
-Dispatcher selection modes: `next_pending` (default), `manual_index`, `range`,
+Timeline render modes: `next_pending` (default), `manual_index`, `range`,
 `failed_only`, `all_again`. `IS_CHANGED` returns NaN so it re-runs every queue.
 
 ### 2.2 The sampler seam — measured against the real graph
@@ -138,7 +138,7 @@ Taken from `video_minimax_h3_r2v_test.json`. The pack replaces exactly three nod
 in it — the Float (Duration), the Math Expression, and the prompt creator — and
 leaves everything from `MiniMaxH3ReferenceToVideo` rightward untouched.
 
-| Dispatcher output | Type | Wires to |
+| Shot Outputs output | Type | Wires to |
 |---|---|---|
 | `prompt` | STRING | `MiniMaxH3ReferenceToVideo.prompt` (via the existing string primitive) |
 | `length` | INT | `MiniMaxH3ReferenceToVideo.length` — replaces the Math Expression |
@@ -448,7 +448,7 @@ render report: per-segment seeds, prompts, durations, time and cost.
 | 5 | H3 Segment Prompter | timeline → `H3_TIMELINE` (prompted) |
 | 6 | H3 Continuity Pass | timeline → `H3_TIMELINE` (validated) |
 | 7 | H3 Timeline | timeline → `H3_TIMELINE` (edited, UI node) |
-| 8 | H3 Shot Dispatcher | timeline → `H3_SHOT` + the primitives of §2.2 |
+| 8 | H3 Shot Outputs | `H3_SHOT` → the primitives of §2.2 |
 | 9 | H3 Ref Binder | `H3_SHOT` + cast → IMAGE slots + retagged prompt |
 | 9b | H3 Track Slice | `H3_TRACK` + `H3_SHOT` → AUDIO for this segment's window |
 | 10 | H3 Vault Write | IMAGE, AUDIO, `H3_SHOT` → timeline (state updated) |

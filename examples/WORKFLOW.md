@@ -76,7 +76,7 @@ planning workflow wrote.
 303.info                 -> 184 PurgeVRAM, 194 Display Any
 ```
 
-`shot` is the wire that matters: it runs from the dispatcher **around** the
+`shot` is the wire that matters: it runs from the Timeline **around** the
 sampler into Vault Write, carrying segment id, pass, take and seed past the part
 of the graph that knows nothing about timelines.
 

@@ -16,6 +16,12 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Never the user's folders. Under ComfyUI's embedded Python folder_paths
+# imports, paths.py then resolves to the REAL output directory, and every test
+# project was written into ComfyUI/output/h3_planner beside the user's own.
+# Blocking the import makes paths.py fall back to the throwaway home folder.
+sys.modules["folder_paths"] = None
+
 from h3_planner import ladder, nodes_story, store  # noqa: E402
 
 FAILED = []
@@ -203,13 +209,12 @@ try:
     # The Timeline node re-authors through a field whitelist, and dropped every
     # Story Planner field: the script and the scene grouping vanished the
     # moment the plan passed downstream.
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    _src = io.open(os.path.join(root, "h3_planner", "nodes_plan.py"),
-                   encoding="utf-8").read()
-    _whitelist = _src.split("authored = {")[1].split("for seg in timeline")[0]
-    for _field in ("scene", "scene_name", "opens_from", "ends_with", "dialogue"):
+    from h3_planner import nodes_plan as _np
+    _whitelist = _np.H3PlannerTimeline.AUTHORED_FIELDS
+    for _field in ("scene", "scene_name", "opens_from", "ends_with", "dialogue",
+                   "speaker", "refine_note"):
         ok("the Timeline node carries %s downstream" % _field,
-           (chr(34) + _field + chr(34)) in _whitelist)
+           _field in _whitelist)
 
     print("")
     print("the airlock and the reference images")
@@ -274,7 +279,7 @@ try:
          "dialogue": " ".join(["word"] * 25)} for i in range(1, 5)]
     shape = planner._script_shape(talky, 30.0)
     ok("an over-written script is flagged",
-       any("continuous narration" in x for x in shape), str(shape)[:100])
+       any("continuous talk" in x for x in shape), str(shape)[:100])
     ok("and it says how much to cut", any("cut roughly" in x for x in shape))
     ok("wall-to-wall speech is flagged",
        any("every segment speaks" in x for x in shape))
@@ -407,8 +412,13 @@ try:
     print("the plan is told to vary the shot")
     for _needle in ("VARY THE SHOT", "NO PERSON in it", "macro",
                     "camera height", "closing shot is the hero"):
-        ok("the beats brief demands %r" % _needle,
-           _needle in nodes_story.BEATS_SYSTEM)
+        ok("the cinematic ad format demands %r" % _needle,
+           _needle in nodes_story.story_modes.FORMATS["cinematic ad"].director)
+    # ...and only the formats it belongs to: a creator filming themselves on a
+    # phone has no shot with nobody in it.
+    ok("UGC does not ask for a shot with no person in it",
+       "NO PERSON" not in nodes_story.story_modes.FORMATS[
+           "UGC - creator talking to camera"].director)
 
     print("")
     print("the runtime you asked for is enforced, not requested")
@@ -571,7 +581,7 @@ try:
     fixed = nodes_story.anchor_world(naked, nodes_story.world_clause(fields),
                                      "Cinematic 35mm")
     ok("a description that names no location gets one",
-       "The location is A sun-drenched corner cafe" in fixed, fixed[:110])
+       "The location is a sun-drenched corner cafe" in fixed, fixed[:110])
     ok("and it goes BEHIND the style prefix, which must lead [Shot 1]",
        fixed.startswith("[Shot 1] Cinematic 35mm, The location is"), fixed[:60])
     already = ("[Shot 1] Cinematic 35mm, the corner cafe, exposed brick behind "
@@ -736,7 +746,7 @@ try:
 
     import h3_planner
     for name in ("H3PlannerStoryPlanner", "H3PlannerSegmentPrompter",
-                 "H3PlannerDispatcher", "H3PlannerVaultWrite"):
+                 "H3PlannerShotOutputs", "H3PlannerVaultWrite"):
         ok("%s is loadable from the pack" % name,
            name in h3_planner.NODE_CLASS_MAPPINGS)
 
@@ -746,9 +756,9 @@ try:
     ok("and for the segment-length window",
        {"min_segment_seconds", "max_segment_seconds"} <= set(types["required"]))
     check("chaining is off by default",
-          types["required"]["chain_first_frames"][1]["default"], False)
+          types["optional"]["chain_first_frames"][1]["default"], False)
     check("one call up to 8 segments",
-          types["required"]["single_call_max"][1]["default"], 8)
+          types["optional"]["single_call_max"][1]["default"], 8)
     check("it returns a timeline, a beat sheet and a report",
           planner.RETURN_NAMES, ("timeline", "beat_sheet", "report"))
 

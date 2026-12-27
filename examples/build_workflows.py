@@ -22,16 +22,17 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # New node ids, chosen well clear of the originals.
-PROJECT, CAST, TIMELINE, DISPATCH, SLICE, VAULT, STITCH = (
+PROJECT, CAST, TIMELINE, OUTPUTS, SLICE, VAULT, STITCH = (
     "300", "301", "302", "303", "304", "305", "306")
 PROMPTER, GATE, VAULT_FINAL = "308", "309", "310"
 STORY = "311"
 RESIZE_2 = "312"
 SLICER = "313"
 
-# Dispatcher output indices — must match H3PlannerDispatcher.RETURN_NAMES.
-D_SHOT, D_PROMPT, D_LENGTH, D_WIDTH, D_HEIGHT = 0, 1, 2, 3, 4
-D_FPS, D_SEED, D_REFINE, D_FIRST, D_INFO = 5, 6, 7, 8, 9
+# H3 Shot Outputs' indices - must match H3PlannerShotOutputs.RETURN_NAMES.
+D_PROMPT, D_LENGTH, D_WIDTH, D_HEIGHT = 0, 1, 2, 3
+D_FPS, D_SEED, D_REFINE, D_FIRST, D_INFO = 4, 5, 6, 7, 8
+T_SHOT = 3                          # the H3 Timeline's `shot`
 
 # Original node ids we rely on.
 O_RESOLUTION, O_MATH, O_DURATION = "115", "131", "132"
@@ -159,26 +160,18 @@ def build_render(original, timeline_json):
     g[PROJECT] = project_node()
     g[CAST] = cast_node()
     g[TIMELINE] = timeline_node(timeline_json, source="saved")
-    g[DISPATCH] = {
+    g[OUTPUTS] = {
         "inputs": {
-            "project": [PROJECT, 0],
-            "timeline": [TIMELINE, 0],
-            "mode": "next_pending",
-            "manual_index": 1,
-            "range_start": 1,
-            "range_end": 0,
-            "force_rerender": False,
+            "shot": [TIMELINE, T_SHOT],
             "prompt_format": "full_reference_6",
-            "reset_stuck": False,
-            "cast": [CAST, 0],
         },
-        "class_type": "H3PlannerDispatcher",
-        "_meta": {"title": "H3 Shot Dispatcher"},
+        "class_type": "H3PlannerShotOutputs",
+        "_meta": {"title": "H3 Shot Outputs"},
     }
     g[SLICE] = {
         "inputs": {
             "audio": [CAST, AUDIO_1],    # the Cast Board's first audio output
-            "shot": [DISPATCH, D_SHOT],
+            "shot": [TIMELINE, T_SHOT],
             "pad_short": True,
             "offset_seconds": 0.0,
         },
@@ -189,7 +182,7 @@ def build_render(original, timeline_json):
     # other, so a draft run never touches the upscaler or the second sampler.
     g[GATE] = {
         "inputs": {
-            "shot": [DISPATCH, D_SHOT],
+            "shot": [TIMELINE, T_SHOT],
             "latent": [O_SEPARATE, 0],
         },
         "class_type": "H3PlannerPassGate",
@@ -222,13 +215,13 @@ def build_render(original, timeline_json):
 
     # --- rewire the existing graph ----------------------------------------
     cond = g[O_H3COND]["inputs"]
-    cond["width"] = [DISPATCH, D_WIDTH]
-    cond["height"] = [DISPATCH, D_HEIGHT]
-    cond["length"] = [DISPATCH, D_LENGTH]
+    cond["width"] = [OUTPUTS, D_WIDTH]
+    cond["height"] = [OUTPUTS, D_HEIGHT]
+    cond["length"] = [OUTPUTS, D_LENGTH]
     cond["ref_audios.ref_audio_0"] = [SLICE, 0]
 
-    # the prompt primitive stays, so the dispatched prompt is visible on canvas
-    g[O_PROMPT_STR]["inputs"]["value"] = [DISPATCH, D_PROMPT]
+    # the prompt primitive stays, so the clip's prompt is visible on canvas
+    g[O_PROMPT_STR]["inputs"]["value"] = [OUTPUTS, D_PROMPT]
 
     # both decodes now hang off the gate rather than straight off the latent
     g[O_DECODE_DRAFT]["inputs"]["samples"] = [GATE, 0]      # draft_latent
@@ -241,8 +234,8 @@ def build_render(original, timeline_json):
     # portrait video — so the reference reached H3 in a different shape to the
     # frame it had to match. Drive it from the same size the sampler uses.
     g[O_RESIZE]["inputs"]["image"] = [CAST, 1]
-    g[O_RESIZE]["inputs"]["width"] = [DISPATCH, D_WIDTH]
-    g[O_RESIZE]["inputs"]["height"] = [DISPATCH, D_HEIGHT]
+    g[O_RESIZE]["inputs"]["width"] = [OUTPUTS, D_WIDTH]
+    g[O_RESIZE]["inputs"]["height"] = [OUTPUTS, D_HEIGHT]
 
     # A SECOND reference. Only ref_image_0 was ever wired, so a cast with
     # a character AND a product handed H3 one image while the prompt cited
@@ -254,8 +247,8 @@ def build_render(original, timeline_json):
     g[RESIZE_2] = {
         "inputs": {
             "image": [CAST, 2],
-            "width": [DISPATCH, D_WIDTH],
-            "height": [DISPATCH, D_HEIGHT],
+            "width": [OUTPUTS, D_WIDTH],
+            "height": [OUTPUTS, D_HEIGHT],
             **{k: v for k, v in g[O_RESIZE]["inputs"].items()
                if k not in ("image", "width", "height")},
         },
@@ -265,12 +258,12 @@ def build_render(original, timeline_json):
     g[O_H3COND]["inputs"]["ref_images.ref_image_1"] = [RESIZE_2, 0]
 
     # both passes take their seed from the plan, never from a roll
-    g[O_NOISE_BASE]["inputs"]["noise_seed"] = [DISPATCH, D_SEED]
-    g[O_NOISE_REFINE]["inputs"]["noise_seed"] = [DISPATCH, D_REFINE]
+    g[O_NOISE_BASE]["inputs"]["noise_seed"] = [OUTPUTS, D_SEED]
+    g[O_NOISE_REFINE]["inputs"]["noise_seed"] = [OUTPUTS, D_REFINE]
 
     # purge VRAM once the plan is resolved, before the model loads
-    g[O_PURGE]["inputs"]["anything"] = [DISPATCH, D_INFO]
-    g[O_DISPLAY]["inputs"]["source"] = [DISPATCH, D_INFO]
+    g[O_PURGE]["inputs"]["anything"] = [OUTPUTS, D_INFO]
+    g[O_DISPLAY]["inputs"]["source"] = [OUTPUTS, D_INFO]
 
     return g
 
@@ -315,8 +308,9 @@ def build_story(timeline_json):
                 "min_segment_seconds": 5.0,
                 "max_segment_seconds": 10.0,
                 "format": "cinematic ad",
-                "dialogue": "spoken lines",
-                "audio_role": "performed on camera",
+                # the rapper performs the connected track on camera
+                "dialogue": "recording - lip-synced on camera",
+                "style_direction": "",
                 "window": 4,
                 "single_call_max": 8,
                 "chain_first_frames": False,

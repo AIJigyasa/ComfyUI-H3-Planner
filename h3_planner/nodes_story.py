@@ -34,13 +34,23 @@ import os
 import re
 import time
 
-from . import engine, ladder, splitter, store
+from . import engine, ladder, live, shots, splitter, store, story_modes
 from .nodes_plan import CATEGORY, cited_tags
-from .nodes_prompt import (FORMAT_GUIDANCE, FORMATS, AUDIO_ROLES, SECTIONS,
-                           DIALOGUE_MODES,
-                           audio_system_block, bind_tags,
-                           _allowed_tags, _cast_block, _hash, asset_names,
-                           canonical_subjects, enforce_audio_exact,
+from .nodes_prompt import (AUDIO_ROLES, SECTIONS, TAG_RE, fold_shots,
+                           as_text, audio_system_block, bind_tags,
+                           bind_role_mentions, cite_performed_audio,
+                           complete_retention, dedupe_definitions,
+                           drop_spoken_lines,
+                           enforce_picture_jobs, fill_definitions,
+                           name_undefined_subjects, one_line_per_audio,
+                           picture_jobs, picture_jobs_block,
+                           reference_images, render_keeping_labels,
+                           scope_to_shots, section_text, subject_lines,
+                           with_defined_subjects,
+                           _allowed_tags, _cast_block, _hash, _tag_number,
+                           asset_names,
+                           canonical_subjects, defined_subjects,
+                           enforce_audio_exact,
                            renumber_shots, strip_asset_names,
                            strip_unknown_tags)
 
@@ -67,15 +77,22 @@ changed halfway through the video in here.
 
   - YOU INVENT THE WORLD. Take the location from the brief when the brief names
     one. Otherwise choose one yourself that serves the piece, and commit to it.
-  - NEVER take the world from a reference photograph. The backdrop a subject
-    was photographed against is not the setting of this video, and a video set
-    in a featureless studio because that is where the casting photo was taken
-    is a failure, not a decision. If the brief does not name a location and you
-    find yourself describing a plain studio backdrop, you have read it off the
-    reference: throw it away and choose a real place.
+  - NEVER take the world from a reference photograph whose job is IDENTITY.
+    The backdrop a subject was photographed against is not the setting of this
+    video, and a video set in a featureless studio because that is where the
+    casting photo was taken is a failure, not a decision. If the brief does not
+    name a location and you find yourself describing a plain studio backdrop,
+    you have read it off the reference: throw it away and choose a real place.
+  - THE ONE EXCEPTION: a picture whose job is FRAME (see PICTURE JOBS) IS the
+    location. Describe the world from it, stage the scenes in it, and cite it
+    as <Picture N>. It is never a <Subject N>.
 
-SUBJECT DEFINITIONS. Define each cast tag once, in the wording that will be
-reused for the whole video. One line per tag, beginning with the tag itself.
+SUBJECT DEFINITIONS. The cast supplies PICTURES, tagged <Picture N>. The
+subjects are the people and objects you find inside them: give each one its own
+<Subject N>, numbered from 1, and say which picture it comes from, for example
+"<Subject 3> the drummer from <Picture 1>". One picture can hold several
+subjects. Define each subject once, in the wording that will be reused for the
+whole video. One line per subject, beginning with its tag.
 Describe only what is visible and permanent — build, face, hair, wardrobe. Do
 not describe action here.
 
@@ -126,24 +143,9 @@ it should. For every segment give:
     "the mood shifts" is not.
   - dialogue: the exact words spoken on camera in this segment, or "" when
     nobody speaks. See below.
-
-VARY THE SHOT. A run of segments all framed the same way is the commonest way
-a machine-written advert gives itself away: five mid-shots at eye level of one
-person holding one object is not coverage, it is the same shot five times.
-Across the piece you need real variety of SCALE, HEIGHT and MOVEMENT.
-
-  - Open on something that establishes where we are — a wide, or a detail so
-    close it is abstract. Not a mid-shot of the subject standing there.
-  - Somewhere in the middle, at least one shot with NO PERSON in it: the
-    product alone, a macro on its surface, material or lettering, light moving
-    across it. This is the shot that makes a product look worth buying, and it
-    is the one a plan written on autopilot always omits.
-  - Change the camera height and the lens between segments. Eye level for every
-    shot is a default, not a choice. Get low, get overhead, get close.
-  - Give the camera something to do — a push, a rise, a lateral track, a rack
-    focus — and do not repeat the same move twice in a row.
-  - The closing shot is the hero. It should be the most composed frame in the
-    piece, and it should not be another mid-shot of someone holding the thing.
+  WHAT IS SHOWN MATCHES WHAT IS SAID. The object, card or product on screen in
+  a segment is the one its line talks about, and the order things are shown
+  follows the order they are named.
 
 THE AIRLOCK. When a segment continues directly from the one before it rather
 than cutting away, it must not change and continue at the same instant. The
@@ -158,26 +160,34 @@ to do: a breath, a weight shift, an eyeline change. A held framing with nothing
 happening renders as a literal freeze and reads as the video having stalled.
 The camera holds still; the performer does not. Keep the hold free of dialogue.
 
-DIALOGUE. If the brief asks for anyone to speak, you must write the actual
-lines here — not a description of them. "She talks about the scent" is useless;
-the line she says is what gets rendered.
+DIALOGUE, when the speech rules below ask you to write it:
 
   - Write what is said, verbatim, as it should be heard. No stage directions,
     no speaker name, no quotation marks: just the words.
+  - IF THE BRIEF QUOTES THE WORDS, use exactly those words, in order, split
+    across the segments. Invent nothing beside them.
   - Keep it speakable inside the segment's length. Roughly two and a half words
     per second is comfortable, so a 7-second shot holds about 17 words. Going
     over means the line is cut off mid-word when the clip ends.
   - Write a script, not a set of slogans: the lines run consecutively across
-    the segments and must read as one continuous piece of writing, each picking
-    up where the last left off.
-  - Leave it "" for a shot that is picture only. Not every shot needs a line,
-    and a hero shot at the end is usually stronger with a single short one or
-    none at all.
+    the segments and read as one continuous piece of writing.
+  - Leave it "" for a shot that is picture only.
 
 The segment durations must add up to approximately the total duration given.
 Use the whole range: a beat that needs four seconds should not be stretched to
 ten, and a held moment should not be chopped.
 """.strip()
+# A cloud API is told only "reply in JSON"; the shape has to be spelled out.
+BEATS_SYSTEM += """
+
+REPLY FORMAT. Return one JSON object with exactly these key names:
+{"style_prefix": "...", "world": "...", "subject_definitions": "...",
+ "segments": [{"seconds": 5.0, "scene": 1, "scene_name": "...",
+               "action": "...", "opens_from": "...", "ends_with": "...",
+               "dialogue": "...", "speaker": "<Subject 1>"}],
+ "performer": "",
+ "voices": [{"subject": "<Subject 1>", "voice": "...", "audio": ""}]}
+Every text value is ONE string, never a list or an object."""
 
 PROSE_SYSTEM = """
 You are writing the finished MiniMax H3 prompts for a run of consecutive
@@ -269,9 +279,100 @@ detailed_description in H3's dialogue form, or nothing will be said on screen:
   - Say what the mouth is doing as the line lands — that is what makes the
     performance visible rather than merely audible.
 """.strip()
+PROSE_SYSTEM += """
+
+YOU WRITE ONE SECTION: detailed_description. The other five sections of every
+segment (subject_definitions, summary, retention_analysis, overall_soundscape,
+non_diegetic_music) are assembled from the plan in code, identically for every
+segment, so do not write them. Spend the whole reply on the shots.
+
+REPLY FORMAT. Return one JSON object: {"segments": [{"detailed_description":
+"..."}]}, one object per segment, in order. The value is ONE string."""
 
 
-VOICE_SAMPLE = "voice sample (clone the timbre)"
+# --------------------------------------------------------------------------
+# the same two calls, when the director plans shots (min_shot_seconds > 0)
+# --------------------------------------------------------------------------
+
+def _between(text, start, end):
+    return text[text.index(start):text.index(end)]
+
+
+SHOTS_SYSTEM = story_modes.for_shots(
+    BEATS_SYSTEM[:BEATS_SYSTEM.index("SEGMENTS. Each segment is ONE")]) + """
+SHOTS. You plan the piece as a list of SHOTS, in order. A shot is one camera
+view, from one cut to the next: one framing, one action. A new angle, a new
+size, a new subject or a new place is a new shot. The shots are grouped into
+rendered clips afterwards, by arithmetic; do not plan clips. For every shot
+give:
+  - seconds: how long it is on screen. See PACING.
+  - scene: which scene it belongs to, and scene_name
+  - action: one or two sentences: the framing and camera (wide, close-up, over
+    the shoulder, push-in ...) and the ONE thing that happens. It has to be
+    finishable in its seconds: a 1.5-second shot is a glance or a detail, not
+    a person crossing a room.
+  - ends_with: the physical state on its last frame: where the subject is,
+    their posture, what is in their hands.
+  - opens_from: only for the first shot of a scene, the state it opens on.
+  - dialogue: the exact words spoken during this shot, or "". See below.
+  WHAT IS SHOWN MATCHES WHAT IS SAID. The object, card or product on screen in
+  a shot is the one its line talks about, and the order things are shown
+  follows the order they are named.
+
+PACING. The rhythm of the cuts is yours to design, and it is the reason you
+are planning shots. Length follows content:
+  - quick shots for details, reactions, inserts and energy
+  - longer shots for a spoken line, a performance, a place to take in, and the
+    closing image
+  - NEVER give every shot the same length. Three quick shots and then a held
+    one is a rhythm; ten equal shots is a slideshow.
+  - a shot with a line lasts at least as long as the line takes to say, at two
+    and a half words a second. A longer line can run on over the next shot:
+    split the words between the two shots.
+  - the seconds of all the shots add up to the total duration given.
+  - each shot differs from the one before it in size, angle or subject.
+    Cutting between two near-identical framings reads as a glitch.
+
+""" + story_modes.for_shots(_between(
+    BEATS_SYSTEM, "DIALOGUE, when the speech rules",
+    "The segment durations must add up")) + """
+REPLY FORMAT. Return one JSON object with exactly these key names:
+{"style_prefix": "...", "world": "...", "subject_definitions": "...",
+ "shots": [{"seconds": 1.5, "scene": 1, "scene_name": "...",
+            "action": "...", "opens_from": "...", "ends_with": "...",
+            "dialogue": "...", "speaker": "<Subject 1>"}],
+ "performer": "",
+ "voices": [{"subject": "<Subject 1>", "voice": "...", "audio": ""}]}
+Every text value is ONE string, never a list or an object."""
+
+# Without the two rules that let the writer choose its own cuts.
+SHOT_PROSE_SYSTEM = PROSE_SYSTEM[:PROSE_SYSTEM.index(
+    "YOU WRITE ONE SECTION")].replace(
+        _between(PROSE_SYSTEM, "  - Respect the SHOT BUDGET",
+                 "CONTINUITY IS THE POINT."), "\n").replace(
+        _between(PROSE_SYSTEM, "INTERNAL CUTS. A segment",
+                 "REFERENCES. Cite only"), "") + """THE SHOT LIST IS FIXED. Every segment below comes with its shots already
+planned: how many, how long, in what order, and which one carries which words.
+Write exactly those shots. Do not add a cut, merge two shots, reorder them or
+move a line to another shot. Code writes the [Shot N] markers and timestamps,
+so do not write either.
+
+  - One string per shot: the framing and lens, the camera move, the light, and
+    the action, in full. Thirty to sixty words.
+  - Fit the action to the shot's own length. Under two seconds holds one
+    movement and one camera move at most.
+  - Name the cast by tag again in every shot they appear in. Nothing carries
+    over from the shot before.
+
+YOU WRITE ONE THING: the shots. The other sections of every segment are
+assembled from the plan in code, so do not write them.
+
+REPLY FORMAT. Return one JSON object: {"segments": [{"shots": ["...",
+"..."]}]}, one object per segment, in order, each with one string per planned
+shot, in order."""
+
+
+VOICE_SAMPLE = story_modes.VOICE_SAMPLE
 
 # The Story Planner's own list. The other two nodes keep the three roles they
 # had: a voice sample changes what the whole audio enforcement is FOR, and
@@ -283,7 +384,7 @@ def speaker_id(index):
     return "(S%d)" % (index + 1)
 
 
-def cast_voices(cast, chosen=None):
+def cast_voices(cast, chosen=None, defined=""):
     """Which audio reference supplies which subject's voice.
 
     Returns ``[{"audio": "<Audio 1>", "subject": "<Subject 2>",
@@ -297,6 +398,11 @@ def cast_voices(cast, chosen=None):
     members = (cast or {}).get("members") or []
     audios = [m["tag"] for m in members if m.get("kind") == "Audio"]
     subjects = [m["tag"] for m in members if m.get("kind") == "Subject"]
+    # The board tags pictures now; subjects come from the director's
+    # subject_definitions, so a cast with no Subject members can still be voiced.
+    for n in sorted(defined_subjects(defined)):
+        if "<Subject %d>" % n not in subjects:
+            subjects.append("<Subject %d>" % n)
     if not audios:
         return []
 
@@ -469,6 +575,10 @@ def world_fields(world):
     if not text:
         return {}
     fields = {}
+    # Written as one paragraph too: "Location: a home office. Time of day:
+    # late morning. Lighting: soft window light." Each label starts a line.
+    text = re.sub(r"(?<=[.;,])\s+(?=(?:%s)\s*:)" % "|".join(
+        re.escape(k) for k in WORLD_KEYS), "\n", text, flags=re.IGNORECASE)
     for line in text.splitlines():
         line = line.strip().lstrip("-*• ").strip()
         if ":" not in line:
@@ -476,7 +586,7 @@ def world_fields(world):
         label, _, value = line.partition(":")
         label = label.strip().lower()
         if label in WORLD_KEYS and value.strip():
-            fields[label] = value.strip().rstrip(".")
+            fields[label] = value.strip().rstrip(".,; ")
     if not fields:
         first = re.split(r"(?<=[.!?])\s", text)[0].strip()
         fields[""] = first[:220]
@@ -645,16 +755,28 @@ def ending_landed(body, ends_with, need=0.45):
     return len(wanted & _content_words(tail)) >= max(2, int(len(wanted) * need))
 
 
-def overran(body, ends_with, need=0.45):
+def _ending_words(ends_with, opens_from=""):
+    """What the ending says that the opening does not.
+
+    A creator holding a card at eye level opens and ends on nearly the same
+    words ("holding ... card in left hand, camera at eye level"), so those
+    words matched shot 1 and the planner cut every later shot, the spoken line
+    with them. Only the words that are new at the end prove it was reached.
+    """
+    return _content_words(ends_with) - _content_words(opens_from)
+
+
+def overran(body, ends_with, need=0.45, opens_from=""):
     """The shot index where this segment's ending is described, if it is early.
 
     Returns the number of shots to keep, or 0 when nothing is wrong. Only
     reports an overrun it can prove: the planned ending is clearly described
     in an earlier shot AND shots follow it.
     """
-    wanted = _content_words(ends_with)
+    wanted = _ending_words(ends_with, opens_from)
     spans = shot_spans(body)
-    if not wanted or len(spans) < 2 or ending_landed(body, ends_with, need):
+    if (len(wanted) < 2 or len(spans) < 2
+            or ending_landed(body, ends_with, need)):
         return 0
     threshold = max(2, int(len(wanted) * need))
     for i, (lo, hi) in enumerate(spans[:-1]):
@@ -663,7 +785,7 @@ def overran(body, ends_with, need=0.45):
     return 0
 
 
-def trim_after_ending(body, ends_with):
+def trim_after_ending(body, ends_with, opens_from=""):
     """Drop the shots that come after this segment's planned ending.
 
     Structural, not prose: whole [Shot N] blocks are removed, never words
@@ -671,7 +793,7 @@ def trim_after_ending(body, ends_with):
     them renders the same action twice and leaves the clip ending somewhere
     the next one does not begin. Returns (body, dropped).
     """
-    keep = overran(body, ends_with)
+    keep = overran(body, ends_with, opens_from=opens_from)
     if not keep:
         return body, 0
     spans = shot_spans(body)
@@ -694,6 +816,8 @@ def anchor_world(body, clause, prefix=""):
     place = (clause or "").strip().rstrip(".")
     if not place:
         return body
+    # "The location is A home studio" read as a typo in every segment.
+    place = re.sub(r"^(A|An|The)\b", lambda m: m.group(1).lower(), place)
     wanted = _content_words(place)
     if wanted and len(wanted & _content_words(body)) >= max(2, len(wanted) // 3):
         return body
@@ -736,14 +860,46 @@ def beats_schema():
     }, ["style_prefix", "world", "subject_definitions", "segments"])
 
 
-def prose_schema():
+def shots_schema():
+    schema = beats_schema()
+    return _renamed(schema, "segments", "shots")
+
+
+def _renamed(node, old, new):
+    """A schema with one property renamed, wherever the wrapper put it."""
+    if isinstance(node, dict):
+        return {(new if k == old else k): _renamed(v, old, new)
+                for k, v in node.items()}
+    if isinstance(node, list):
+        return [_renamed(v, old, new) for v in node]
+    return new if node == old else node
+
+
+def shot_prose_schema():
     return engine.json_schema({
         "segments": {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {k: {"type": "string"} for k in SECTIONS},
-                "required": list(SECTIONS),
+                "properties": {"shots": {"type": "array",
+                                         "items": {"type": "string"}}},
+                "required": ["shots"],
+            },
+        },
+    }, ["segments"])
+
+
+def prose_schema():
+    # Only the description. The model wrote all six sections for every
+    # segment and code then replaced five of them; on a local model that was
+    # half of a nineteen-minute run spent on text that was thrown away.
+    return engine.json_schema({
+        "segments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"detailed_description": {"type": "string"}},
+                "required": ["detailed_description"],
             },
         },
     }, ["segments"])
@@ -878,6 +1034,229 @@ def segment_count(total, rungs_seconds):
     return max(1, int(math.ceil(total / longest - 1e-9)))
 
 
+_STAMP = re.compile(
+    r"(\[\s*Shot\s+\d+\s*\])\s*,?\s*(?:At\s*)?(\d{1,2}):(\d{1,2})"
+    r"(?:[ .:,](\d{1,3}))?\s*,?", re.IGNORECASE)
+
+
+def normalize_stamps(body):
+    """Every "[Shot N] At m:ss[ .]fff" as "[Shot N] At MM:SS.mmm,"."""
+    def fix(m):
+        millis = (m.group(4) or "0").ljust(3, "0")[:3]
+        return "%s At %02d:%02d.%s, " % (m.group(1), int(m.group(2)),
+                                        int(m.group(3)), millis)
+    return _STAMP.sub(fix, body or "")
+
+
+_GENERIC = r"(?:card|tier|product|setup|set|item|object)"
+
+
+def cast_names(canon):
+    """{tag: [names]} read from the director's own cast lines.
+
+    Its lines look like "<Subject 4> the Studio card from <Picture 4>, ..." or
+    "<Subject 1> is the creator, from <Picture 1>". The name is the words
+    between the tag and "from"/the first comma; a card is also found by its
+    own name without "card" ("the Studio tier").
+    """
+    out = {}
+    for line in subject_lines(canon):
+        m = re.match(r"\s*(<Subject \d+>)\s*(?:is\s+)?(?:the\s+|a\s+|an\s+)?"
+                     r"(.+?)(?=\s+from\s+<|,|:|\.|$)", line, re.IGNORECASE)
+        if not m:
+            continue
+        name = m.group(2).strip()
+        if len(name) < 3 or "<" in name:
+            continue
+        names = [name]
+        core = re.sub(r"\s+" + _GENERIC + r"$", "", name, flags=re.IGNORECASE)
+        if core != name and len(core) >= 4:
+            # "Studio" alone is a common word: "Ghibli studio style" became
+            # "Ghibli <Subject 4> style". It binds only as "Studio card" or
+            # "Studio tier"; a distinctive name ("Curios/Jigyasu") binds alone.
+            names.append((core, bool(re.search(r"[/\s]", core))))
+        out.setdefault(m.group(1), names)
+    return out
+
+
+def bind_cast_names(text, names, whole=False):
+    """The first plain-word mention of each cast member becomes its tag.
+
+    Outside spoken lines and quotes: "Studio" said in <d>...</d> is a word,
+    not a picture. With ``whole`` every mention is tagged (the director's
+    beats, which the writer copies), otherwise only the first, and only when
+    the tag is not already cited.
+    """
+    if not text or not names:
+        return text
+    parts = re.split(r"(<d>.*?</d>|[\"\u201c][^\"\u201d]*[\"\u201d])", text,
+                     flags=re.IGNORECASE | re.DOTALL)
+    for tag, forms in names.items():
+        if not whole and tag in text:
+            continue
+        alone = [f for f in forms if isinstance(f, str)]
+        alone += [f[0] for f in forms if isinstance(f, tuple) and f[1]]
+        noun = [f[0] for f in forms if isinstance(f, tuple) and not f[1]]
+        choices = [r"(?:%s)(?:\s+%s)?" % ("|".join(re.escape(f) for f in alone),
+                                          _GENERIC)] if alone else []
+        if noun:
+            choices.append(r"(?:%s)\s+%s" % ("|".join(re.escape(f) for f in noun),
+                                             _GENERIC))
+        pattern = re.compile(r"\b(?:the\s+)?(?:%s)\b(?!\s*>)"
+                             % "|".join(choices), re.IGNORECASE)
+        done = False
+        for i in range(0, len(parts), 2):
+            if done and not whole:
+                break
+            new, hit = pattern.subn(tag, parts[i], count=0 if whole else 1)
+            if hit:
+                parts[i], done = new, True
+    return "".join(parts)
+
+
+def clamp_stamps(body, render, margin=0.3, min_shot=1.2):
+    """Respace the cuts evenly when one lands at the clip's end, out of order,
+    or leaves a shot too short to read.
+
+    "[Shot 2] At 00:05.875" came back for a 5.875s clip and the prompt
+    creator's timing pass let it through: a cut on the very last frame. And
+    "[Shot 2] At 00:00.980" gave a man under a second to swivel his chair
+    round to the lens. The airlock hold is pinned after this, on purpose.
+    """
+    marks = list(re.finditer(r"\[\s*Shot\s+(\d+)\s*\](?:\s*At\s+(\d{2}):"
+                             r"(\d{2}\.\d{3})\s*,?)?", body or "",
+                             re.IGNORECASE))
+    if len(marks) < 2:
+        return body
+    times = [int(m.group(2)) * 60 + float(m.group(3)) if m.group(2) else None
+             for m in marks[1:]]
+    last = 0.0
+    ok = True
+    # Only demand a readable length when the clip has room for one.
+    floor = min_shot if float(render) / len(marks) >= min_shot else 0.0
+    for t in times:
+        if (t is None or t <= last or t >= float(render) - margin
+                or t - last < floor):
+            ok = False
+            break
+        last = t
+    if ok and floor and float(render) - last < floor:
+        ok = False
+    if ok:
+        return body
+    n = len(marks)
+    out, cursor = [], 0
+    for i, m in enumerate(marks):
+        out.append(body[cursor:m.start()])
+        if i == 0:
+            out.append("[Shot %s]" % m.group(1))
+        else:
+            at = float(render) * i / n
+            out.append("[Shot %s] At %02d:%06.3f," % (m.group(1), int(at // 60),
+                                                    at % 60))
+        cursor = m.end()
+    out.append(body[cursor:])
+    return re.sub(r"[ \t]{2,}", " ", "".join(out))
+
+
+_PLAIN_LABELS = {"build", "body", "face", "hair", "skin", "wardrobe", "clothing",
+                 "outfit", "form", "shape", "material", "finish", "surface",
+                 "colour", "color", "colours", "colors", "appearance", "look",
+                 "features", "details"}
+
+
+def join_definition_lines(text):
+    """One line per subject, as the H3 guide asks.
+
+    qwen3-vl wrote each subject as a labelled list ("<Subject 1> the creator
+    from <Picture 1>." then "Build: ...", "Face: ...", "Hair: ..." on lines of
+    their own). Lines that start with no tag belong to the subject above.
+    """
+    out = []
+    # subject_lines, not splitlines: the director also writes it as one
+    # paragraph ("... from <Picture 1>. Build: medium. Face: ..."), and every
+    # later pass splits on full stops the same way.
+    for raw in subject_lines(text):
+        line = raw.strip().lstrip("-*\u2022 ").strip()
+        if not line:
+            continue
+        if re.match(r"<\s*Subject\s*\d+\s*>", line) or not out:
+            out.append(line.rstrip("."))
+        else:
+            # "Build: medium" -> "medium": the prompt engine rewrote the
+            # labels as "build, medium, face, round face", a list of field
+            # names where a description belongs.
+            # A label that says something ("Label: STUDIO") keeps it, lower
+            # case, since "STUDIO" alone no longer says it is printed text.
+            head = re.match(r"^([A-Za-z][A-Za-z ]{1,20}):\s*", line)
+            if head and head.group(1).strip().lower() in _PLAIN_LABELS:
+                line = line[head.end():]
+                line = line[:1].lower() + line[1:] if line[1:2].islower() else line
+            elif head:
+                line = head.group(1).lower() + ": " + line[head.end():]
+            out[-1] = "%s; %s" % (out[-1].rstrip(".;: "), line.rstrip("."))
+    return "\n".join(l + "." for l in out)
+
+
+_OBJECT_WORDS = re.compile(
+    r"\b(?:card|tier|product|bottle|logo|poster|sign|package|packaging|box|"
+    r"device|phone|laptop|mug|cup|can|jar|book|object|item|flyer|banner|"
+    r"label|watch|shoe|bag|desk|table|chair|car|bike|furniture|setup)s?\b",
+    re.IGNORECASE)
+_PERSON_RETENTION = "identity, face, hair, build and clothing exactly as defined"
+
+
+def object_retention(prompt, names):
+    """A card's retention line said "identity, face, hair, build and
+    clothing". An object keeps its design, shape, colours and printed text."""
+    text = prompt.get("retention_analysis") or ""
+    for tag, forms in (names or {}).items():
+        first = forms[0] if forms else ""
+        if isinstance(first, tuple):
+            first = first[0]
+        if not _OBJECT_WORDS.search(first or ""):
+            continue
+        text = re.sub(r"(%s[^:<]*:\s*fully_preserved\s*-\s*)%s"
+                      % (re.escape(tag), re.escape(_PERSON_RETENTION)),
+                      r"\1design, shape, colours and printed text exactly as "
+                      r"defined", text)
+    prompt["retention_analysis"] = text
+    return prompt
+
+
+def drop_frame_subjects(canon, jobs):
+    """Take the FRAME picture back out of the cast. Returns (canon, moved).
+
+    A frame picture is the place the shots are staged in, cited as
+    <Picture N>. qwen3-vl also made the room "<Subject 2> desk", so the same
+    picture was a location and a cast member at once. ``moved`` maps each
+    dropped subject number to its picture, so beats citing it can be pointed
+    at the picture instead.
+    """
+    frames = {n for n, job in (jobs or {}).items() if job == "frame"}
+    if not frames or not canon:
+        return canon, {}
+    kept, moved = [], {}
+    for line in subject_lines(canon):
+        tags = TAG_RE.findall(line)
+        first = tags[0] if tags else None
+        pictures = {int(n) for kind, n in tags if kind.lower() == "picture"}
+        if (first and first[0].lower() == "subject" and pictures
+                and pictures <= frames):
+            moved[int(first[1])] = min(pictures)
+            continue
+        kept.append(line)
+    return "\n".join(kept), moved
+
+
+def swap_tags(text, moved):
+    """Point <Subject N> at <Picture M> for each subject that was a frame."""
+    for number, picture in (moved or {}).items():
+        text = re.sub(r"<\s*Subject\s*%d\s*>" % number, "<Picture %d>" % picture,
+                      text or "", flags=re.IGNORECASE)
+    return text
+
+
 def cast_reference_images(cast, limit=4):
     """The cast's uploaded images, encoded for a vision call.
 
@@ -898,6 +1277,11 @@ def cast_reference_images(cast, limit=4):
 
 # --------------------------------------------------------------------------
 
+# The `planner` switch. Skipping used to mean bypassing the node by hand.
+PLAN, USE_SAVED, OFF = "plan", "use saved plan", "off"
+PLANNER_MODES = (PLAN, USE_SAVED, OFF)
+
+
 class H3PlannerStoryPlanner:
     """A brief in, a fully written timeline out, in one model call.
 
@@ -913,31 +1297,22 @@ class H3PlannerStoryPlanner:
                 "project": ("H3_PROJECT",),
                 "idea": ("STRING", {
                     "multiline": True, "default": "",
-                    "tooltip": "the whole brief: what happens, who is in it, what it is for"}),
+                    "tooltip": "the whole brief: who is in it (cite the Cast Board as <Picture N>), where it happens, what happens from start to end, and what it is for. Quote exact lines in double quotes to have them spoken word for word."}),
+                "format": (list(story_modes.FORMAT_NAMES), {
+                    "default": "cinematic ad",
+                    "tooltip": "what kind of video this is. It changes what the director plans (structure, coverage, how much is said) and how every segment is written (lens, light, camera, texture). 'custom' uses only your style_direction."}),
+                "dialogue": (list(story_modes.SPEECH_MODES), {
+                    "default": story_modes.NATIVE,
+                    "tooltip": story_modes.SPEECH_HELP}),
                 "total_seconds": ("FLOAT", {
-                    "default": 30.0, "min": 2.0, "max": 600.0, "step": 0.5}),
+                    "default": 30.0, "min": 2.0, "max": 600.0, "step": 0.5,
+                    "tooltip": "the whole video's length. With a recording, set it to the recording's length."}),
                 "min_segment_seconds": ("FLOAT", {
                     "default": 5.0, "min": 0.5, "max": 15.0, "step": 0.1,
                     "tooltip": "shortest clip the planner may ask for. Longer clips cost less per second of video, because the fixed per-run overhead is amortised."}),
                 "max_segment_seconds": ("FLOAT", {
                     "default": 10.0, "min": 1.0, "max": 15.0, "step": 0.1,
                     "tooltip": "longest clip your card can render. A ceiling, not a target — the planner varies length to suit each beat."}),
-                "format": (FORMATS, {"default": "cinematic ad"}),
-                "dialogue": (list(DIALOGUE_MODES), {
-                    "default": "auto",
-                    "tooltip": "whether anyone speaks on camera. 'spoken lines' makes the planner write the actual script and render it as H3 <d>[English] ...</d> dialogue with speaker IDs; 'auto' decides from the brief; 'none' keeps it picture only."}),
-                "audio_role": (list(STORY_AUDIO_ROLES), {
-                    "default": "performed on camera",
-                    "tooltip": "what the connected audio IS. The first three treat it as the soundtrack, reused exactly: 'performed on camera' when a visible subject raps or sings it. 'voice sample' is the opposite and is the one for an ad: the audio is only a timbre, the dialogue is written here and generated in that voice. Ignored with no audio in the cast."}),
-                "window": ("INT", {
-                    "default": 4, "min": 1, "max": 12,
-                    "tooltip": "segments written per prose call once the piece is too long for one reply. Each window sees the previous window's closing state."}),
-                "single_call_max": ("INT", {
-                    "default": 8, "min": 1, "max": 40,
-                    "tooltip": "at or below this many segments the whole video is written in ONE prose call, which is what makes it consistent. Above it, windows are used."}),
-                "chain_first_frames": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "start each segment from the previous one's last frame, within a scene. Hard visual continuity at the joins, but artifacts compound across a long chain — leave off unless you need it."}),
                 "provider": (engine.providers(), {"default": "Ollama (Local)"}),
                 "ollama_url": ("STRING", {"default": "http://127.0.0.1:11434"}),
                 "ollama_model": ("STRING", {"default": engine.default_ollama_model()}),
@@ -945,13 +1320,27 @@ class H3PlannerStoryPlanner:
                                           "max": 1.2, "step": 0.05}),
                 "reuse_existing": ("BOOLEAN", {
                     "default": True,
-                    "tooltip": "keep segments already written from the same brief"}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF,
+                    "tooltip": "keep segments already written from the same brief and settings"}),
+                "seed": ("INT", {"control_after_generate": "fixed", "default": 0, "min": 0, "max": 0xFFFFFFFF,
                                  "tooltip": "change to replan the whole video"}),
             },
             "optional": {
                 "cast": ("H3_CAST",),
-                "style_prefix_override": ("STRING", {"default": ""}),
+                "style_direction": ("STRING", {
+                    "multiline": True, "default": "",
+                    "tooltip": "your own direction on top of the format: tone, camera, light, pacing, what to avoid. It is given to the director and to every segment, and wins where it disagrees with the format."}),
+                "style_prefix_override": ("STRING", {
+                    "default": "",
+                    "tooltip": "the phrase at the start of every segment, e.g. 'Ghibli studio style, illustration'. Blank = the director chooses one."}),
+                "chain_first_frames": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "start each segment from the previous one's last frame, within a scene. Hard visual continuity at the joins, but artifacts compound across a long chain — leave off unless you need it."}),
+                "window": ("INT", {
+                    "default": 4, "min": 1, "max": 12,
+                    "tooltip": "segments written per call once the piece is longer than single_call_max. Each window sees the previous window's closing state."}),
+                "single_call_max": ("INT", {
+                    "default": 8, "min": 1, "max": 40,
+                    "tooltip": "at or below this many segments the whole video is written in ONE call, which is what makes it consistent."}),
                 "api_key": ("STRING", {"default": ""}),
                 "api_model": ("STRING", {"default": ""}),
                 "max_output_tokens": ("INT", {"default": 8192, "min": 256,
@@ -961,6 +1350,16 @@ class H3PlannerStoryPlanner:
                 "keep_alive": ("STRING", {"default": "10m"}),
                 "request_timeout": ("INT", {"default": 900, "min": 30,
                                             "max": 3600}),
+                # LAST on purpose. Workflows save values by position, so an
+                # input added next to min_segment_seconds would push every
+                # later value of a saved workflow into the wrong box.
+                "min_shot_seconds": ("FLOAT", {
+                    "default": 1.5, "min": 0.0, "max": 10.0, "step": 0.1,
+                    "tooltip": "shortest SHOT (one camera view, between two cuts). The director plans the rhythm shot by shot and the shots are packed into clips of min/max_segment_seconds. Lower = faster cutting; under about 1s H3 may skip a cut. 0 = off: plan whole clips, as before."}),
+                # Last again, for the same reason.
+                "planner": (list(PLANNER_MODES), {
+                    "default": PLAN,
+                    "tooltip": "plan = write the story (nothing is called when nothing changed). use saved plan = no AI call: go straight to rendering this project's last plan. off = skip this node: the H3 Timeline uses the cards it already has."}),
             },
         }
 
@@ -969,19 +1368,55 @@ class H3PlannerStoryPlanner:
     FUNCTION = "plan"
     CATEGORY = CATEGORY
 
+    # audio_role and every argument after it default, so ComfyUI (which passes
+    # keywords and no longer has an audio_role input) and older positional
+    # callers both reach the same code. An old (dialogue, audio_role) pair is
+    # translated by story_modes.resolve.
     def plan(self, project, idea, total_seconds, min_segment_seconds,
-             max_segment_seconds, format, dialogue, audio_role, window,
-             single_call_max,
-             chain_first_frames, provider, ollama_url, ollama_model,
-             temperature, reuse_existing, seed, cast=None,
+             max_segment_seconds, format, dialogue, audio_role="", window=4,
+             single_call_max=8,
+             chain_first_frames=False, provider="Ollama (Local)",
+             ollama_url="http://127.0.0.1:11434", ollama_model="",
+             temperature=0.35, reuse_existing=True, seed=0, cast=None,
              style_prefix_override="", api_key="", api_model="",
              max_output_tokens=8192, num_ctx=16384, keep_alive="10m",
-             request_timeout=900):
+             request_timeout=900, style_direction="", min_shot_seconds=0.0,
+             planner="plan"):
 
+        if planner == OFF:
+            return (None, "", "planner is off: no AI call. The H3 Timeline "
+                              "uses the cards it already has.")
+        if planner == USE_SAVED:
+            return self._saved_plan(project)
         if not idea.strip():
             raise ValueError("nothing to plan from — describe the video in `idea`.")
         if not engine.available():
             raise RuntimeError(engine.MISSING)
+        ollama_model = ollama_model or engine.default_ollama_model()
+
+        # ---- what kind of video, and where its words come from -----------
+        speech = story_modes.resolve(dialogue, audio_role, cast)
+        spec = story_modes.format_spec(format)
+        if spec.name == story_modes.CUSTOM and not style_direction.strip():
+            raise ValueError(
+                "format is %r but style_direction is empty, so there is no "
+                "direction at all. Write your style in style_direction, or "
+                "pick a format." % story_modes.CUSTOM)
+        full_cast = cast
+        cast = story_modes.used_cast(cast, speech)
+        # The existing sound passes read these two names. From here on they
+        # mean what the chosen mode says, not what the widgets used to say.
+        audio_role = speech.audio_role
+        dialogue = {"required": "spoken lines", "if_brief": "auto",
+                    "no": "none"}[speech.lines]
+        unused_audio = ""
+        if story_modes.has_audio(full_cast) and not speech.uses_audio:
+            unused_audio = (
+                "the connected audio is NOT used: dialogue is %r, which "
+                "generates the sound. If your render graph still feeds that "
+                "audio to the sampler, disconnect it there too, or pick a "
+                "'recording' or 'in the voice of the audio ref' mode."
+                % speech.mode)
 
         started = time.time()
         low = min(float(min_segment_seconds), float(max_segment_seconds))
@@ -1002,6 +1437,30 @@ class H3PlannerStoryPlanner:
                 % (low, high, rung_seconds[0],
                    ", ".join("%.3fs" % x for x in ladder_neighbours(project, low, high))))
 
+        # Shot pacing. 0 plans whole clips, exactly as before it existed.
+        min_shot = max(0.0, float(min_shot_seconds or 0.0))
+        pacing_notes = []
+        if min_shot and rung_seconds and min_shot > max(rung_seconds):
+            pacing_notes.append(
+                "min_shot_seconds is %.1f but the longest clip is %.3fs, and a "
+                "shot cannot outlast its clip, so %.3fs was used."
+                % (min_shot, max(rung_seconds), max(rung_seconds)))
+            min_shot = max(rung_seconds)
+
+        # A recording plays straight through the video, so the video has to
+        # be as long as it. Reported, not changed: total_seconds is the user's.
+        length_note = ""
+        if speech.recording:
+            heard = story_modes.audio_seconds(cast)
+            if heard and abs(heard - float(total_seconds)) > 0.75:
+                length_note = (
+                    "the recording is %.2fs long but total_seconds is %.2fs, "
+                    "so the video %s. Set total_seconds to %.1f."
+                    % (heard, float(total_seconds),
+                       "ends before the recording does"
+                       if heard > float(total_seconds)
+                       else "runs on after the recording ends", heard))
+
         backend_kwargs = dict(
             provider=provider, ollama_url=ollama_url,
             ollama_model=ollama_model, api_model=api_model,
@@ -1010,22 +1469,33 @@ class H3PlannerStoryPlanner:
             max_output_tokens=max_output_tokens, num_ctx=num_ctx)
         cfg = engine.backend_config(api_key=api_key,
                                     **backend_kwargs)
-
+        # A different model is a different plan, the same as a new seed.
+        writer_note = ""
+        switched = store.writer_changed(project["timeline_path"], backend_kwargs)
+        if switched and reuse_existing:
+            reuse_existing = False
+            writer_note = ("model changed from %s to %s, so every segment "
+                           "was replanned (locked ones kept)." % switched)
+            print("[H3Planner] story planner: %s" % writer_note)
 
         allowed = _allowed_tags(cast)
         cast_block = _cast_block(cast)
-        names = asset_names(cast)
+        names = asset_names(full_cast)
         audio_tag = next((m["tag"] for m in (cast or {}).get("members", [])
                           if m.get("kind") == "Audio"), "")
         subject_tag = next((m["tag"] for m in (cast or {}).get("members", [])
                             if m.get("kind") == "Subject"), "")
+        jobs = picture_jobs(cast)
+        jobs_block = picture_jobs_block(cast)
         # Order-paired for now; the beat sheet recasts it from the brief.
-        voices = cast_voices(cast)
+        voices = cast_voices(cast) if speech.mode == story_modes.CLONE else []
 
-        fingerprint = _hash(idea, total_seconds, low, high, format, seed,
-                            dialogue, audio_role,
-                            cast_block, style_prefix_override,
-                            project["fps"], project["max_seconds"])
+        fingerprint = _hash(self.PLAN_VERSION, idea, total_seconds, low, high,
+                            spec.name, seed, speech.mode, speech.lines,
+                            style_direction.strip(), cast_block, jobs_block,
+                            style_prefix_override,
+                            project["fps"], project["max_seconds"],
+                            *((self.SHOT_VERSION, min_shot) if min_shot else ()))
 
         # ---- 0. has anything actually changed? ---------------------------
         # Two model calls fired on every queue, even when the inputs were
@@ -1035,50 +1505,86 @@ class H3PlannerStoryPlanner:
         # inputs, it IS the answer.
         done = self._already_planned(project, fingerprint, reuse_existing)
         if done is not None:
-            ctx = done.get("context") or {}
-            sheet = self._beat_sheet(done, ctx.get("style_prefix", ""),
-                                     ctx.get("world", ""),
-                                     ctx.get("subject_definitions", ""))
+            sheet = self._sheet_of(done)
             note = ("unchanged since the last plan — %d segment(s) reused, "
                     "no model calls. Change the idea, the seed or a setting "
                     "to replan." % len(done["segments"]))
             print("[H3Planner] story planner: %s" % note)
             return (done, sheet, note)
 
+        # Everything the prose and assembly passes need about this run, in one
+        # place rather than threaded through a dozen signatures.
+        self._run = {"speech": speech, "spec": spec,
+                     "style": story_modes.style_block(style_direction),
+                     "jobs": jobs, "jobs_block": jobs_block,
+                     "voices": [], "performer": "", "idea": idea,
+                     "min_shot": min_shot}
+
         # ---- 1. the beat sheet, in one call ------------------------------
         wanted = segment_count(float(total_seconds), rung_seconds)
         # Show the planner the actual references. Described from the brief
         # alone it invents a person, and an invented description beside a real
         # photograph is the contradiction H3 blends.
-        seen = cast_reference_images(cast)
+        seen, shown, unseen = reference_images(cast)
         beats = self._call_beats(cfg, idea, float(total_seconds), wanted,
                                  rungs, format, cast_block, audio_tag,
                                  dialogue, seen, audio_role, voices)
-        # "use <audio 1> for the male character" only exists in the brief, and
-        # the director is the only pass that reads it. Untrusted like every
-        # other field: cast_voices checks each pair against the real cast.
-        voices = cast_voices(cast, beats.get("voices"))
+        beat_calls = 1
+        if min_shot:
+            beats, again = self._retry_shots(
+                beats, float(total_seconds), rung_seconds, min_shot,
+                lambda fix: self._call_beats(
+                    cfg, idea, float(total_seconds), wanted, rungs, format,
+                    cast_block, audio_tag, dialogue, seen, audio_role, voices,
+                    fix))
+            beat_calls += again
+        if speech.mode == story_modes.CLONE:
+            # "use <audio 1> for the male character" only exists in the
+            # brief, and the director is the only pass that reads it.
+            # Untrusted like every other field: cast_voices checks each pair.
+            voices = cast_voices(cast, beats.get("voices"),
+                                 beats.get("subject_definitions", ""))
 
         prefix = (style_prefix_override.strip()
-                  or engine.clean(beats.get("style_prefix", "")))
-        world = engine.clean(beats.get("world", ""))
-        canon = engine.dedupe_subjects(
-            engine.clean(beats.get("subject_definitions", "")))
+                  or as_text(beats.get("style_prefix", "")))
+        world = as_text(beats.get("world", ""))
+        # Not engine.dedupe_subjects: it renumbers what it keeps from 1, so a
+        # cast of <Subject 2> and <Subject 4> became 1 and 2 while every beat
+        # still cited 2 and 4.
+        canon = dedupe_definitions(join_definition_lines(
+            as_text(beats.get("subject_definitions", ""), "\n")))
+        canon, moved = drop_frame_subjects(canon, jobs)
+        self._run["canon"] = canon
 
         # Everything a single segment has to be told about the whole piece.
         # Assembled once so all of them get the SAME words for the same room;
         # identical wording is what makes two clips render one location.
         story = {"fields": world_fields(world), "cast": cast,
-                 "format": format, "total": 0}
+                 "format": spec.name, "total": 0}
 
         # Who may speak. A `speaker` naming a subject the cast does not
         # have is a tag that binds no face, and it travelled all the way to
         # the card before anything looked at it.
         subjects = [m["tag"] for m in (cast or {}).get("members", [])
                     if m.get("kind") == "Subject"]
+        subjects += ["<Subject %d>" % n for n in sorted(defined_subjects(canon))
+                     if "<Subject %d>" % n not in subjects]
         miscast = []
 
-        rows = list(beats.get("segments") or [])
+        rows = (shots.read_rows(beats) if min_shot
+                else list(beats.get("segments") or []))
+        # Not `names`: that already holds the asset file names, and reusing it
+        # made strip_asset_names delete the tags themselves.
+        called = cast_names(canon)
+        self._run["names"] = called
+        for row in rows:
+            for key in ("action", "opens_from", "ends_with", "speaker"):
+                if isinstance(row, dict) and row.get(key):
+                    row[key] = swap_tags(as_text(row[key]), moved)
+                    if key != "speaker":
+                        # The writer copies the beats; a beat that says "the
+                        # Studio card" gives it nothing to bind a picture to.
+                        row[key] = bind_cast_names(row[key], called, whole=True)
         if not rows:
             raise RuntimeError(
                 "the planner returned no segments. Try a longer `idea`, a "
@@ -1086,9 +1592,27 @@ class H3PlannerStoryPlanner:
 
         # Enforce the runtime the user asked for. Without this the plan is
         # however long the model felt like making it.
-        rows, dropped = fit_count(rows, float(total_seconds), rung_seconds)
-        lengths = reconcile([r.get("seconds") for r in rows],
-                            float(total_seconds), rung_seconds)
+        if min_shot:
+            rows, found = shots.clean_rows(rows, min_shot, max(rung_seconds))
+            pacing_notes += found
+            if not rows:
+                raise RuntimeError(
+                    "the planner returned shots with nothing in them. Re-run "
+                    "with a new seed, or use a stronger model.")
+            by_speaker = speech.writes and not speech.narrator
+            for row in rows:
+                if not speech.writes:
+                    row["dialogue"] = ""
+                if by_speaker:
+                    row["speaker"] = self._speaker_of(row, subjects, miscast)
+            rows, lengths, found = shots.pack(
+                rows, float(total_seconds), rung_seconds, min_shot, by_speaker)
+            pacing_notes += found
+            dropped = 0
+        else:
+            rows, dropped = fit_count(rows, float(total_seconds), rung_seconds)
+            lengths = reconcile([r.get("seconds") for r in rows],
+                                float(total_seconds), rung_seconds)
 
         # The runtime can be unreachable with the beats the model chose: nine
         # clips capped at 9.417s cannot fill a 90-second slot however they are
@@ -1124,19 +1648,24 @@ class H3PlannerStoryPlanner:
         for i, (row, seconds) in enumerate(zip(rows, lengths)):
             scene = int(row.get("scene") or 1)
             prev = segments[-1] if segments else None
-            same_scene = prev is not None and prev["scene"] == scene
+            # A clip of several shots can end in a later scene than it began.
+            same_scene = prev is not None and (
+                prev["shots"][-1]["scene"] if prev.get("shots")
+                else prev["scene"]) == scene
             segments.append({
                 "id": "seg_%02d" % (i + 1),
-                "beat": engine.clean(row.get("action", ""))[:120],
+                "beat": as_text(row.get("action", ""))[:120],
                 "target_duration": round(seconds, 3),
                 "scene": scene,
-                "scene_name": engine.clean(row.get("scene_name", "")),
-                "action": engine.clean(row.get("action", "")),
-                "opens_from": engine.clean(row.get("opens_from", "")),
-                "ends_with": engine.clean(row.get("ends_with", "")),
+                "scene_name": as_text(row.get("scene_name", "")),
+                "action": as_text(row.get("action", "")),
+                "opens_from": as_text(row.get("opens_from", "")),
+                "ends_with": as_text(row.get("ends_with", "")),
                 "dialogue": ("" if dialogue == "none"
-                             else engine.clean(row.get("dialogue", ""))),
-                "speaker": self._speaker_of(row, subjects, miscast),
+                             else as_text(row.get("dialogue", ""))),
+                "speaker": ("narrator" if speech.narrator
+                            and as_text(row.get("dialogue", ""))
+                            else self._speaker_of(row, subjects, miscast)),
                 # Chaining is opt-in and never crosses a scene: a cut to a new
                 # location must not start from the last frame of the old one.
                 "link": ("continue" if (chain_first_frames and same_scene)
@@ -1146,14 +1675,48 @@ class H3PlannerStoryPlanner:
                 # it is the TRIMMED clock — the stitcher cuts every clip back
                 # to target_duration, so this is where the segment really lands
                 "audio_start": round(clock, 3),
+                "shots": row.get("shots") if min_shot else [],
             })
             clock += seconds
 
         # A shot must open on what the one before it actually ended on, whatever
         # the model wrote in its own opens_from.
         for prev, seg in zip(segments, segments[1:]):
-            if seg["scene"] == prev["scene"] and prev["ends_with"]:
+            # Between planned shots a cut is a new framing on purpose, and
+            # opening it on the old one undoes the cut. Only a chained clip
+            # really starts on the last frame of the one before. The director's
+            # own opens_from goes too: it wrote the framing it had just cut
+            # away from, "The shot opens on Over-the-shoulder shot" in front
+            # of a medium shot. The shot's action says how it opens.
+            if min_shot and seg["link"] != "continue":
+                seg["opens_from"] = ""
+                continue
+            if ((min_shot or seg["scene"] == prev["scene"])
+                    and prev["ends_with"]):
                 seg["opens_from"] = prev["ends_with"]
+
+        # Lines that cannot be said in their clip, and voices the director
+        # never described, go back for one narrow repair call.
+        repair_notes = []
+        if speech.writes:
+            repair_notes = self._repair_script(cfg, segments, beats, speech,
+                                               idea, subjects)
+
+        # Who speaks, settled in code for the chosen mode.
+        speech_notes = repair_notes + self._settle_speakers(
+            segments, speech, subjects, beats, voices)
+        voices = self._run["voices"] or voices
+        if min_shot:
+            performer = (self._run.get("performer") or ""
+                         if speech.mode == story_modes.LIPSYNC else "")
+            for seg in segments:
+                shots.settle(
+                    seg, min_shot, performer,
+                    self._hold_seconds(seg["target_duration"])
+                    if seg["link"] == "continue" else 0.0,
+                    float(project["fps"]))
+        quotes_lost = (story_modes.missing_quotes(idea, segments)
+                       if speech.writes else [])
 
         context = {
             "style_prefix": prefix,
@@ -1161,7 +1724,16 @@ class H3PlannerStoryPlanner:
             "subject_definitions": canon,
             "total_duration": float(total_seconds),
             "shot_count": len(segments),
+            "format": spec.name,
+            "dialogue_mode": speech.mode,
+            "style_direction": style_direction.strip(),
         }
+        if speech.uses_audio and audio_tag:
+            context["audio_role"] = audio_role
+        if jobs:
+            context["picture_jobs"] = {str(n): j for n, j in jobs.items()}
+        if self._run["voices"]:
+            context["voices"] = [dict(v) for v in self._run["voices"]]
         # So a single card can be refined later without re-queueing the
         # graph. The API key is deliberately never stored.
         store.remember_backend(context, backend_kwargs)
@@ -1191,7 +1763,7 @@ class H3PlannerStoryPlanner:
         # The beat sheet was a call too — reporting only the prose calls
         # understates what this cost, which is the number being compared
         # against the Segment Prompter's one-per-segment.
-        calls, failed, notes = 1, [], []
+        calls, failed, notes = beat_calls, [], []
         if not todo:
             notes.append(
                 "nothing needed writing — every segment is locked or was "
@@ -1211,6 +1783,30 @@ class H3PlannerStoryPlanner:
                 continue
 
             for seg, obj in zip(batch, written):
+                if min_shot and shots.missing(obj, seg):
+                    # Short of a shot: ask again for this clip alone, which
+                    # leaves nothing else to run it together with.
+                    try:
+                        solo = self._call_prose(
+                            cfg, timeline, [seg],
+                            self._previous(timeline, seg), prefix, world,
+                            canon, cast_block, audio_tag, audio_role, format,
+                            idea, subject_tag, voices)
+                        calls += 1
+                        if solo and (shots.missing(solo[0], seg)
+                                     < shots.missing(obj, seg)):
+                            obj = solo[0]
+                    except Exception as ex:
+                        notes.append("%s: the retry for its missing shot "
+                                     "failed (%s)"
+                                     % (seg["id"], engine.short_error(ex)))
+                    gaps = shots.missing(obj, seg)
+                    if gaps:
+                        notes.append(
+                            "%s: the writer left out %d of its %d shots, "
+                            "twice. They use the director's own short "
+                            "description; Refine the card for more detail."
+                            % (seg["id"], gaps, len(seg["shots"])))
                 prompt, invented = self._assemble(
                     obj, seg, prefix, allowed, names, audio_tag, canon,
                     audio_role, subject_tag, voices, story)
@@ -1312,7 +1908,9 @@ class H3PlannerStoryPlanner:
             notes.append(count_note)
         if window_note:
             notes.append(window_note)
-        unwritten = [x["id"] for x in timeline["segments"]
+        if writer_note:
+            notes.append(writer_note)
+        unwritten =[x["id"] for x in timeline["segments"]
                      if not x.get("prompt")]
         if unwritten:
             failed.append(
@@ -1321,13 +1919,33 @@ class H3PlannerStoryPlanner:
                 % ", ".join(unwritten))
         if drift_note:
             notes.append(drift_note)
+        notes.extend(pacing_notes)
         notes.extend(self._overlong(timeline["segments"]))
         notes.extend(self._script_shape(timeline["segments"],
-                                        float(total_seconds)))
+                                        float(total_seconds), spec))
         notes.extend(story.get("trimmed") or [])
-        mismatch = self._audio_role_mismatch(cast, audio_role, idea)
-        if mismatch:
-            notes.insert(0, mismatch)
+        # _audio_role_mismatch guarded the old audio_role widget, which is
+        # gone: the dialogue mode now says what the audio is for.
+        for extra in (unused_audio, length_note):
+            if extra:
+                notes.insert(0, extra)
+        notes.extend(speech_notes)
+        if moved:
+            notes.append(
+                "the plan made %s a cast member, but %s is the FRAME picture "
+                "(the place). It stays a picture and every beat now cites it "
+                "as the setting."
+                % (", ".join("<Subject %d>" % n for n in sorted(moved)),
+                   ", ".join(sorted({"<Picture %d>" % p for p in moved.values()}))))
+        if unseen:
+            notes.append("pictures the director could not see: %s"
+                         % ", ".join(unseen))
+        if quotes_lost:
+            failed.append(
+                "the idea quotes %d line(s) that no segment speaks: %s. "
+                "Re-run with a new seed, or write them on the cards."
+                % (len(quotes_lost), "; ".join('"%s"' % q[:50]
+                                               for q in quotes_lost)))
         if audio_role == VOICE_SAMPLE:
             notes.extend(self._voices_used(timeline["segments"], voices))
         if miscast:
@@ -1346,8 +1964,259 @@ class H3PlannerStoryPlanner:
         report = self._report(timeline, project, prefix, world, cast_block,
                               format, rungs, calls, reused, failed, notes,
                               float(total_seconds), time.time() - started,
-                              audio_role, voices)
+                              audio_role, voices, speech)
         return (timeline, sheet, report)
+
+    # 2: the dialogue and format controls, picture jobs and the repairs the
+    # Segment Prompter learned. Plans from before are written again.
+    PLAN_VERSION = "story-2"
+    # Only in the fingerprint while shot pacing is on, so a plan made without
+    # it is still recognised as finished.
+    SHOT_VERSION = "shots-1"
+
+    @staticmethod
+    def _retry_shots(beats, total, rung_seconds, min_shot, again):
+        """One more try when the shot list cannot make the runtime.
+
+        Returns (the better of the two replies, extra calls made). Arithmetic
+        can stretch a list a little; three shots asked to cover a minute, or
+        seventeen seconds of shots for a thirty-second film, is not a pace
+        anyone chose.
+        """
+        def judge(reply):
+            rows, _ = shots.clean_rows(shots.read_rows(reply), 0.1, 1e6)
+            planned = sum(r["asked"] for r in rows)
+            short = max(0.0, total - len(rows) * max(rung_seconds)
+                        - 0.5) if rows else total
+            surplus = max(0, len(rows) - shots.most_shots(
+                total, rung_seconds, min_shot))
+            off = abs(planned - total) / total
+            return (short > 0 or surplus > 0 or off > 0.35,
+                    (not rows, short, surplus, off), len(rows), planned)
+
+        bad, score, count, planned = judge(beats)
+        if not bad:
+            return beats, 0
+        print("[H3Planner] story planner: %d shots adding up to %.1fs for a "
+              "%.1fs video - asking the director once more"
+              % (count, planned, total))
+        try:
+            second = again(
+                "YOUR LAST PLAN HAD %d SHOTS ADDING UP TO %.1f SECONDS. The "
+                "video is %.1f seconds. Plan it again so the shots add up to "
+                "that." % (count, planned, total))
+        except Exception as ex:
+            print("[H3Planner] story planner: the second try failed: %s"
+                  % engine.short_error(ex))
+            return beats, 1
+        return (second if judge(second)[1] < score else beats), 1
+
+    def _settle_speakers(self, segments, speech, subjects, beats, voices):
+        """Who speaks each segment, decided in code for the chosen mode.
+
+        Every rule here is a guarantee the director was only asked for.
+        Returns report notes.
+        """
+        notes = []
+        run = self._run
+        if speech.mode in (story_modes.NONE, story_modes.VOICEOVER,
+                           story_modes.MUSIC):
+            dropped = sum(1 for seg in segments if seg.get("dialogue"))
+            for seg in segments:
+                seg["dialogue"], seg["speaker"] = "", ""
+            if dropped:
+                notes.append("the plan wrote %d line(s) in a mode where "
+                             "nothing is written (%s); they were removed"
+                             % (dropped, speech.mode))
+            return notes
+
+        if speech.mode == story_modes.LIPSYNC:
+            performer = as_text(beats.get("performer", "")).strip()
+            if performer not in subjects:
+                named = [seg["speaker"] for seg in segments
+                         if seg.get("speaker") in subjects]
+                performer = (max(sorted(set(named)), key=named.count) if named
+                             else subjects[0] if subjects else "")
+                if performer:
+                    notes.append("the plan named no performer for the "
+                                 "recording, so %s lip-syncs it. If that is "
+                                 "the wrong person, say who in the idea."
+                                 % performer)
+            for seg in segments:
+                seg["dialogue"] = ""
+                if seg.get("speaker") != performer:
+                    seg["speaker"] = ""
+            if performer and not any(seg["speaker"] for seg in segments):
+                # No segment was marked on camera; a lip-sync video in which
+                # nobody lip-syncs is the one outcome this mode rules out.
+                for seg in segments:
+                    if performer in (seg.get("action") or ""):
+                        seg["speaker"] = performer
+                if not any(seg["speaker"] for seg in segments):
+                    for seg in segments:
+                        seg["speaker"] = performer
+            run["performer"] = performer
+            return notes
+
+        if speech.mode == story_modes.NARRATOR:
+            for seg in segments:
+                seg["speaker"] = "narrator" if seg.get("dialogue") else ""
+            if any(seg["dialogue"] for seg in segments):
+                run["voices"] = story_modes.native_voices(
+                    beats.get("voices"), [], narrator=True)
+            return notes
+
+        if speech.mode == story_modes.NATIVE:
+            defaulted = []
+            for seg in segments:
+                if seg.get("dialogue") and not seg.get("speaker") and subjects:
+                    seg["speaker"] = subjects[0]
+                    defaulted.append(seg["id"])
+                if not seg.get("dialogue"):
+                    seg["speaker"] = ""
+            if defaulted:
+                notes.append("%s had a line but no speaker; %s says it"
+                             % (", ".join(defaulted), subjects[0]))
+            run["voices"] = story_modes.native_voices(
+                beats.get("voices"),
+                [seg["speaker"] for seg in segments if seg.get("dialogue")])
+        return notes
+
+    SPOKEN_PER_SECOND = 2.5
+
+    @classmethod
+    def _line_budget(cls, seg):
+        """Words that can be said inside this clip, after the airlock hold."""
+        seconds = float(seg["target_duration"])
+        if seg.get("link") == "continue":
+            seconds -= cls._hold_seconds(seconds)
+        return max(3, int(seconds * cls.SPOKEN_PER_SECOND))
+
+    def _repair_script(self, cfg, segments, beats, speech, idea, subjects):
+        """Two passes: the second only for lines the first left too long."""
+        notes = self._repair_once(cfg, segments, beats, speech, idea, strict=False)
+        if any(self._too_long(seg, idea) for seg in segments):
+            notes += self._repair_once(cfg, segments, beats, speech, idea,
+                                       strict=True)
+        return notes
+
+    def _too_long(self, seg, idea):
+        line = (seg.get("dialogue") or "").strip()
+        if not line or len(line.split()) <= self._line_budget(seg):
+            return False
+        quoted = [story_modes._flat(q) for q in story_modes.quoted_script(idea)]
+        return not any(q and q[:40] in story_modes._flat(line) for q in quoted)
+
+    def _repair_once(self, cfg, segments, beats, speech, idea, strict=False):
+        """Shorten lines that cannot be spoken in their clip, and describe the
+        voices, in one text-only call. Returns report notes.
+
+        26 words were written into a 5.2s clip, which H3 cuts off mid-word;
+        reporting it left the user to rewrite the script by hand. A line the
+        brief quotes is the user's own and is never shortened.
+        """
+        long_ = [seg for seg in segments if self._too_long(seg, idea)]
+        speakers = sorted({seg.get("speaker") for seg in segments
+                           if seg.get("dialogue") and seg.get("speaker")})
+        if speech.narrator:
+            speakers = ["narrator"]
+        described = {str(v.get("subject", "")).strip().lower()
+                     for v in beats.get("voices") or [] if isinstance(v, dict)
+                     and str(v.get("voice", "")).strip()}
+        need_voices = ([] if speech.mode == story_modes.CLONE or strict else
+                       [x for x in speakers if x.lower() not in described])
+        if not long_ and not need_voices:
+            return []
+
+        lines = ["Fix this video script. Return JSON only:",
+                 '{"lines": [{"id": "seg_01", "line": "..."}], '
+                 '"voices": [{"subject": "<Subject 1>", "voice": "..."}]}', ""]
+        if long_:
+            lines += ["LINES TOO LONG TO SAY IN THEIR CLIP. Rewrite each to at "
+                      "most its word limit, keeping its meaning and its place "
+                      "in the script. Spoken English, no quotation marks:"]
+            if strict:
+                lines += ["YOUR LAST VERSIONS WERE STILL TOO LONG. Count the "
+                          "words. Keep only the one thing this line must say; "
+                          "drop greetings and filler. Short is right."]
+            for seg in long_:
+                lines.append('  %s (limit %d words, %.1fs): %s'
+                             % (seg["id"], self._line_budget(seg),
+                                seg["target_duration"], seg["dialogue"]))
+            lines.append("")
+        if need_voices:
+            lines += ["VOICES TO DESCRIBE, one each, used for the whole video: "
+                      "gender, age, tone, pace, accent. Match what the brief "
+                      "and the cast say about the speaker:"]
+            lines += ["  %s" % x for x in need_voices]
+            lines += ["", "CAST:", self._run.get("canon", "")]
+        lines += ["", "THE BRIEF:", idea.strip()[:1500]]
+        live.step("Fixing a line")
+        try:
+            obj, _ = engine.generate(
+                cfg, "You edit video scripts. Reply with JSON only.",
+                "\n".join(lines), engine.json_schema({
+                    "lines": {"type": "array", "items": {"type": "object",
+                              "properties": {"id": {"type": "string"},
+                                             "line": {"type": "string"}}}},
+                    "voices": {"type": "array", "items": {"type": "object",
+                               "properties": {"subject": {"type": "string"},
+                                              "voice": {"type": "string"}}}},
+                }, ["lines"]), required_keys=("lines",))
+        except Exception as ex:
+            return ["the script repair call failed (%s); long lines are left "
+                    "as written and flagged below" % engine.short_error(ex)]
+        notes = []
+        by_id = {seg["id"]: seg for seg in long_}
+        fixed = []
+        for row in (obj or {}).get("lines") or []:
+            if not isinstance(row, dict):
+                continue
+            seg = by_id.get(str(row.get("id", "")).strip())
+            new = as_text(row.get("line", "")).strip().strip('"\u201c\u201d')
+            # Untrusted: kept only if it now fits and still says something.
+            if seg and new and len(new.split()) <= self._line_budget(seg):
+                seg["dialogue"] = new
+                fixed.append(seg["id"])
+        if fixed:
+            notes.append("shortened the line in %s so it can be said inside "
+                         "its clip" % ", ".join(fixed))
+        voices = [v for v in (obj or {}).get("voices") or []
+                  if isinstance(v, dict) and str(v.get("voice", "")).strip()]
+        if voices:
+            beats["voices"] = list(beats.get("voices") or []) + voices
+        return notes
+
+    @classmethod
+    def IS_CHANGED(cls, planner="plan", **kwargs):
+        # The saved plan changes on disk, where ComfyUI's cache cannot see it.
+        return store.run_token() if planner == USE_SAVED else ""
+
+    def _sheet_of(self, timeline):
+        ctx = timeline.get("context") or {}
+        return self._beat_sheet(timeline, ctx.get("style_prefix", ""),
+                                ctx.get("world", ""),
+                                ctx.get("subject_definitions", ""))
+
+    def _saved_plan(self, project):
+        """The plan on disk, whatever the idea box says now. No model call."""
+        saved = store.load(project["timeline_path"])
+        if not saved or not saved.get("segments"):
+            raise ValueError(
+                "planner is 'use saved plan', but project %r has no plan yet. "
+                "Set planner to 'plan' and queue once, or set project_name to "
+                "a project you have already planned." % project["name"])
+        empty = [s["id"] for s in saved["segments"] if not s.get("prompt")]
+        if empty:
+            raise ValueError(
+                "planner is 'use saved plan', but %s of project %r has no "
+                "prompt. Set planner to 'plan' and queue once, or write it on "
+                "the card." % (", ".join(empty), project["name"]))
+        note = ("using the saved plan: %d segment(s), no AI call. Changes to "
+                "the idea or settings are ignored until planner is 'plan'."
+                % len(saved["segments"]))
+        print("[H3Planner] story planner: %s" % note)
+        return (saved, self._sheet_of(saved), note)
 
     @staticmethod
     def _already_planned(project, fingerprint, reuse_existing):
@@ -1378,13 +2247,22 @@ class H3PlannerStoryPlanner:
 
     def _call_beats(self, cfg, idea, total, wanted, rungs, format,
                     cast_block, audio_tag, dialogue="auto", images=None,
-                    audio_role="background only", voices=()):
+                    audio_role="background only", voices=(), fix=""):
         menu = ", ".join("%.3fs" % s for _, s in rungs)
-        system = BEATS_SYSTEM
-        guidance = FORMAT_GUIDANCE.get(format, "").strip()
-        if guidance:
-            system += "\n\n" + guidance
-        if audio_tag and audio_role == VOICE_SAMPLE:
+        run = getattr(self, "_run", None) or {}
+        spec = run.get("spec") or story_modes.format_spec(format)
+        speech = run.get("speech")
+        min_shot = run.get("min_shot") or 0.0
+        word = story_modes.for_shots if min_shot else (lambda text: text)
+        system = SHOTS_SYSTEM if min_shot else BEATS_SYSTEM
+        for extra in (word(spec.director), run.get("style", ""),
+                      word(story_modes.director_block(speech, audio_tag))
+                      if speech else ""):
+            if extra:
+                system += "\n\n" + extra
+        if speech is not None and speech.recording:
+            pass                    # director_block said it, the right way
+        elif audio_tag and audio_role == VOICE_SAMPLE:
             # The opposite instruction. Told the audio "will be used exactly
             # as given", the director plans a piece with no dialogue in it,
             # because the soundtrack is already decided.
@@ -1392,33 +2270,68 @@ class H3PlannerStoryPlanner:
                 "\n\nThe supplied audio assets are VOICE SAMPLES, one per "
                 "character. Their contents are not used: you write the script "
                 "and it is spoken in those voices. Cast them in `voices`, and "
-                "name the speaking subject in each segment's `speaker`.")
+                "name the speaking subject in each %s's `speaker`."
+                % word("segment"))
         elif audio_tag:
             system += ("\n\nAn audio asset (%s) is supplied and will be used "
                        "exactly as given. Do not plan any sound of your own."
                        % audio_tag)
 
+        said = lambda lengths: word(self._dialogue_brief(
+            dialogue, lengths, total,
+            voices if audio_role == VOICE_SAMPLE else (), spec))
+        if min_shot:
+            seconds = [s for _, s in rungs]
+            few, many = shots.guide(total, seconds, min_shot,
+                                    story_modes.shot_pace(spec),
+                                    getattr(cfg, "max_output_tokens", 0)
+                                    or 8192)
+            longest = max(seconds)
+            sizing = [
+                "SHOT LENGTHS: `seconds` is between %.1f and %.1f. The shots "
+                "add up to %.1f seconds." % (min_shot, longest, total),
+                "",
+                # _dialogue_brief reads every second entry.
+                said([(0, s) for s in (2, 2, 3, 3, 5, 5, 8)
+                      if s <= longest] or [(0, longest)]),
+                "",
+                "HOW MANY: between %d and %d shots. Vary their lengths."
+                % (few, many),
+            ]
+            if speech is not None and speech.writes and not speech.narrator:
+                sizing += [
+                    "", "CHANGING SPEAKER starts a new rendered clip, which "
+                    "lasts at least %.1f seconds with the shots around it, so "
+                    "at most %d changes of speaker fit in this video."
+                    % (min(seconds),
+                       max(0, shots.most_clips(total, seconds) - 1))]
+            if fix:
+                sizing += ["", fix]
+        else:
+            sizing = [
+                "ALLOWED CLIP LENGTHS — every `seconds` value must be one of these "
+                "exactly. They are the only lengths the renderer accepts:",
+                "  " + menu,
+                "",
+                said(rungs),
+                "",
+                "Aim for about %d segments. Fewer, longer clips are preferred: a "
+                "clip may cut internally, and doing the fast cutting inside one "
+                "clip looks more continuous than splitting it into more clips."
+                % wanted,
+            ]
         user = "\n".join([
             "THE BRIEF:",
             idea.strip(),
             "",
             "TOTAL DURATION: %.3f seconds." % total,
             "",
-            "ALLOWED CLIP LENGTHS — every `seconds` value must be one of these "
-            "exactly. They are the only lengths the renderer accepts:",
-            "  " + menu,
-            "",
-            self._dialogue_brief(dialogue, rungs, total,
-                                 voices if audio_role == VOICE_SAMPLE else ()),
-            "",
-            "Aim for about %d segments. Fewer, longer clips are preferred: a "
-            "clip may cut internally, and doing the fast cutting inside one "
-            "clip looks more continuous than splitting it into more clips."
-            % wanted,
+        ] + sizing + [
             "",
             "CAST — the only tags that exist:",
             cast_block,
-        ])
+        ] + (["", "PICTURE JOBS — what each cast picture is for:",
+              run["jobs_block"]] if run.get("jobs_block") else []))
         if audio_role == VOICE_SAMPLE and voices:
             user += "\n\n" + "\n".join([
                 "VOICE CASTING. Each audio asset is one character's voice. "
@@ -1426,12 +2339,16 @@ class H3PlannerStoryPlanner:
                 "subject}. Read the brief: it may say which voice belongs to "
                 "whom. If it does not, choose and be consistent.",
                 "  audio tags: " + ", ".join(v["audio"] for v in voices),
-                "Then set every segment's `speaker` to the subject tag "
-                "saying that segment's line, exactly as written in the cast.",
+                word("Then set every segment's `speaker` to the subject tag "
+                     "saying that segment's line, exactly as written in the "
+                     "cast."),
             ])
+        live.step("Planning the story")
         obj, _ = engine.generate(
-            cfg, system, user, beats_schema(),
-            required_keys=("style_prefix", "world", "segments"),
+            cfg, system, user,
+            shots_schema() if min_shot else beats_schema(),
+            required_keys=("style_prefix", "world",
+                           "shots" if min_shot else "segments"),
             images=images or [])
         if not obj:
             raise RuntimeError(
@@ -1442,15 +2359,31 @@ class H3PlannerStoryPlanner:
     def _call_prose(self, cfg, timeline, batch, before, prefix, world, canon,
                     cast_block, audio_tag, audio_role, format, idea,
                     subject_tag="", voices=()):
-        system = engine.full_ref_system() + "\n\n" + PROSE_SYSTEM
-        guidance = FORMAT_GUIDANCE.get(format, "").strip()
-        if guidance:
-            system += "\n\n" + guidance
-        audio_block = (voice_system_block(voices)
-                       if audio_role == VOICE_SAMPLE
-                       else audio_system_block(audio_tag, audio_role))
+        run = getattr(self, "_run", None) or {}
+        spec = run.get("spec") or story_modes.format_spec(format)
+        speech = run.get("speech")
+        paced = bool(batch and batch[0].get("shots"))
+        system = (engine.full_ref_system() + "\n\n"
+                  + (SHOT_PROSE_SYSTEM if paced else PROSE_SYSTEM))
+        for extra in (spec.writer, run.get("style", "")):
+            if extra:
+                system += "\n\n" + extra
+        if speech is not None and speech.mode in (
+                story_modes.NATIVE, story_modes.NARRATOR, story_modes.NONE):
+            audio_block = story_modes.writer_block(speech, run.get("voices") or ())
+        elif audio_role == VOICE_SAMPLE:
+            audio_block = voice_system_block(voices)
+        else:
+            audio_block = audio_system_block(audio_tag, audio_role)
+            if audio_block and speech is not None and speech.recording:
+                audio_block += ("\n\nWRITE NO SPOKEN WORDS: no <d> lines and "
+                                "no quoted speech. Every word heard is already "
+                                "in %s." % audio_tag)
         if audio_block:
             system += "\n\n" + audio_block
+        if run.get("jobs_block"):
+            system += ("\n\nPICTURE JOBS — what each cast picture is for:\n"
+                       + run["jobs_block"])
 
         total = sum(s["target_duration"] for s in timeline["segments"])
         lines = [
@@ -1476,13 +2409,20 @@ class H3PlannerStoryPlanner:
                       idea.strip()[:1200]]
         if before is not None:
             lines += ["", "THE SEGMENT IMMEDIATELY BEFORE THIS RUN ended like "
-                      "this. The first segment below opens on it:",
+                      "this. " + (
+                          "Keep wardrobe, props and light matching it; the "
+                          "first segment below cuts to its own framing:"
+                          if paced and batch[0].get("link") != "continue"
+                          else "The first segment below opens on it:"),
                       "  " + (before.get("ends_with")
                               or before.get("action") or "(not recorded)")]
 
         lines += ["", "THE SEGMENTS TO WRITE:"]
         for seg in batch:
             render = seg.get("render_duration") or seg["target_duration"]
+            if seg.get("shots"):
+                lines += self._shot_list(seg, voices, subject_tag, audio_tag)
+                continue
             lines += [
                 "",
                 "--- SEGMENT %d (%s), scene %s%s ---"
@@ -1505,11 +2445,7 @@ class H3PlannerStoryPlanner:
                  if seg.get("link") == "continue" else "  starts on a cut."),
                 "  opens on:  %s" % (seg.get("opens_from") or "(continue from above)"),
                 "  action:    %s" % (seg.get("action") or seg.get("beat") or ""),
-                ("  SAYS, verbatim, spoken by %s inside "
-                 "<d>[English] ...</d>:  %s"
-                 % (self._speaker_label(seg, voices, subject_tag),
-                    seg["dialogue"])
-                 if seg.get("dialogue") else "  says:      nothing, picture only"),
+                self._says_line(seg, voices, subject_tag, audio_tag),
                 ("  ENDS ON, and the clip stops there: %s. The segment "
                  "after this one opens on exactly that, so anything you "
                  "write past it is rendered twice."
@@ -1520,11 +2456,15 @@ class H3PlannerStoryPlanner:
             "",
             "Return exactly %d segment object(s), in this order. Object N "
             "describes SEGMENT N above and nothing else: its action, its "
-            "shot budget, its line. Do not put the whole piece in any one "
-            "of them." % len(batch),
+            "%s, its line. Do not put the whole piece in any one "
+            "of them." % (len(batch), "own shot list" if paced
+                          else "shot budget"),
         ]
 
-        obj, _ = engine.generate(cfg, system, "\n".join(lines), prose_schema(),
+        live.step("Writing the prompts")
+        obj, _ = engine.generate(cfg, system, "\n".join(lines),
+                                 shot_prose_schema() if paced
+                                 else prose_schema(),
                                  required_keys=("segments",))
         if not obj:
             raise RuntimeError("the provider returned nothing usable")
@@ -1533,10 +2473,80 @@ class H3PlannerStoryPlanner:
             raise RuntimeError("no segments in the reply")
         return written[:len(batch)]
 
+    def _shot_list(self, seg, voices, subject_tag, audio_tag):
+        """One planned segment as the writer sees it: its shots, and only them."""
+        rows = seg["shots"]
+        lines = [
+            "",
+            "--- SEGMENT %d (%s), scene %s%s ---"
+            % (seg["index"] + 1, seg["id"], seg.get("scene"),
+               (" — " + seg["scene_name"]) if seg.get("scene_name") else ""),
+            "  THIS OBJECT DESCRIBES ONLY THIS SEGMENT. Everything below "
+            "belongs to it and to no other.",
+            "  %.3fs long, %d shot(s): return `shots` with exactly %d "
+            "string(s), in this order."
+            % (seg["target_duration"], len(rows), len(rows)),
+        ]
+        if seg.get("opens_from"):
+            lines.append("  opens on:  %s" % seg["opens_from"])
+        scene = seg.get("scene")
+        for i, shot in enumerate(rows):
+            where = ""
+            if shot.get("scene") != scene:
+                scene = shot.get("scene")
+                where = " NEW PLACE%s." % (
+                    ": " + shot["scene_name"] if shot.get("scene_name") else "")
+            lines.append("  SHOT %d, %.1f seconds.%s %s"
+                         % (i + 1, shot["seconds"], where, shot["action"]))
+            if shot.get("hold"):
+                lines.append("      The camera does not move and nobody "
+                             "speaks; the performer breathes or shifts.")
+            else:
+                lines.append("    " + self._says_line(
+                    dict(seg, dialogue=shot["dialogue"],
+                         speaker=shot["speaker"]),
+                    voices, subject_tag, audio_tag))
+        if seg.get("ends_with"):
+            lines.append("  the last shot ends on: %s. Show nothing after it."
+                         % seg["ends_with"].rstrip("."))
+        return lines
+
+    def _script_in(self, body, seg, label):
+        """The planned words in the shots that carry them, or None."""
+        def enforce(text, line):
+            probe, _ = story_modes.enforce_script(
+                {"detailed_description": text}, (line or "").strip(), label)
+            return probe["detailed_description"]
+        return shots.script(body, seg, enforce)
+
+    def _says_line(self, seg, voices, subject_tag, audio_tag):
+        """What the writer is told about this segment's speech."""
+        run = getattr(self, "_run", None) or {}
+        speech = run.get("speech")
+        mode = speech.mode if speech else ""
+        if mode == story_modes.LIPSYNC:
+            if seg.get("speaker"):
+                return ("  ON CAMERA: %s speaks the recording %s here, mouth "
+                        "matching it throughout. Write NO words."
+                        % (seg["speaker"], audio_tag))
+            return ("  CUTAWAY: %s carries on as a voice-over; nobody on "
+                    "screen speaks. Write NO words." % audio_tag)
+        if mode == story_modes.VOICEOVER:
+            return ("  %s plays as a voice-over; nobody on screen speaks. "
+                    "Write NO words." % audio_tag)
+        if mode in (story_modes.MUSIC, story_modes.NONE):
+            return "  says:      nothing, nobody speaks"
+        if seg.get("dialogue"):
+            return ("  SAYS, verbatim, spoken by %s inside "
+                    "<d>[English] ...</d>:  %s"
+                    % (self._speaker_label(seg, run.get("voices") or voices,
+                                           subject_tag), seg["dialogue"]))
+        return "  says:      nothing, picture only"
+
     @staticmethod
     def _speaker_of(row, subjects, miscast):
         """The `speaker` this beat row claims, if the cast really has it."""
-        wanted = engine.clean(row.get("speaker", ""))
+        wanted = as_text(row.get("speaker", ""))
         if not wanted or not subjects:
             return wanted if not subjects else ""
         if wanted in subjects:
@@ -1553,6 +2563,11 @@ class H3PlannerStoryPlanner:
         came out of one mouth.
         """
         wanted = (seg.get("speaker") or "").strip()
+        if wanted == "narrator":
+            # No subject to bind: the guide's stable voice description + (Sx).
+            ids = [v["speaker"] for v in (voices or [])
+                   if v.get("subject") == "narrator"]
+            return "The narrator, off camera, %s" % (ids[0] if ids else "(S1)")
         for v in (voices or []):
             if v.get("subject") and v["subject"] == wanted:
                 return "%s %s" % (v["subject"], v["speaker"])
@@ -1577,7 +2592,10 @@ class H3PlannerStoryPlanner:
         many calls produced it.
         """
         render = seg.get("render_duration") or seg["target_duration"]
-        prompt = {k: engine.clean(obj.get(k)) or "N/A" for k in SECTIONS}
+        paced = bool(seg.get("shots"))
+        if paced:
+            obj = {"detailed_description": shots.compose(obj, seg, prefix)}
+        prompt = {k: section_text(obj, k) or "N/A" for k in SECTIONS}
         prompt = {k: strip_asset_names(v, names) or "N/A"
                   for k, v in prompt.items()}
         # The summary is written here, not asked for. The prose call never
@@ -1596,10 +2614,62 @@ class H3PlannerStoryPlanner:
                             seg.get("link") == "continue"),
                 story.get("format", ""))
 
+        run = getattr(self, "_run", None) or {}
+        speech = run.get("speech")
+        mode = speech.mode if speech else ""
+        jobs = run.get("jobs") or {}
         invented = []
         if allowed:
-            prompt, _bound = bind_tags(prompt, allowed)
-            prompt, invented = strip_unknown_tags(prompt, allowed)
+            # The Segment Prompter's sequence: bind bare tags against the
+            # cast AND the subjects the plan defined, name role words, fill
+            # missing definitions, then untag what nothing defines.
+            wide = (with_defined_subjects({"subject_definitions": canon},
+                                          allowed) if canon else allowed)
+            prompt, _bound = bind_tags(prompt, wide)
+            if canon:
+                prompt, _roles = bind_role_mentions(prompt, canon)
+                for key in ("detailed_description",):
+                    prompt[key] = bind_cast_names(prompt.get(key),
+                                                  run.get("names") or {})
+                prompt, _filled = fill_definitions(prompt, canon)
+            prompt, renamed = name_undefined_subjects(prompt, wide)
+            prompt, invented = strip_unknown_tags(prompt, wide)
+            invented = sorted(set(invented) | set(renamed))
+        if jobs:
+            prompt, _jobs = enforce_picture_jobs(prompt, jobs)
+
+        # Speech, per mode. A mode that writes nothing keeps nothing a model
+        # wrote anyway: that is how a presenter came to lip-sync lines the
+        # recording never said.
+        performer = run.get("performer") or ""
+        on_camera = mode == story_modes.LIPSYNC and seg.get("speaker")
+        if mode in (story_modes.NONE, story_modes.MUSIC, story_modes.VOICEOVER) \
+                or (mode == story_modes.LIPSYNC and not on_camera):
+            prompt, _gone = story_modes.strip_all_speech(prompt)
+        elif mode == story_modes.LIPSYNC:
+            prompt, _gone = drop_spoken_lines(prompt)
+            prompt, _cited = cite_performed_audio(
+                prompt, _tag_number(performer, "Subject"), audio_tag,
+                "performed on camera", "audio")
+        if mode in (story_modes.NATIVE, story_modes.NARRATOR, story_modes.CLONE):
+            # The planned line, verbatim, and nothing the writer made up.
+            label = self._speaker_label(
+                seg, run.get("voices") or voices, subject_tag)
+            placed = (self._script_in(prompt["detailed_description"], seg, label)
+                      if paced else None)
+            if placed is not None:
+                prompt["detailed_description"] = placed
+            else:
+                prompt, _script = story_modes.enforce_script(
+                    prompt, (seg.get("dialogue") or "").strip(), label,
+                    hold=seg.get("link") == "continue")
+        if mode in (story_modes.NATIVE, story_modes.NARRATOR):
+            voices_now = run.get("voices") or []
+            prompt["overall_soundscape"] = story_modes.native_soundscape(
+                voices_now, {seg.get("speaker")} if seg.get("dialogue") else set())
+            prompt["non_diegetic_music"] = (
+                "N/A - no score; a score generated clip by clip cannot run "
+                "across the cuts, so music is added in the edit.")
         if audio_tag and audio_role == VOICE_SAMPLE:
             # A segment with no line must not be told its characters speak.
             # Both sources: the planned line, and whatever the writer actually
@@ -1610,14 +2680,18 @@ class H3PlannerStoryPlanner:
                                        re.IGNORECASE))
             prompt, _ = enforce_voice_reference(prompt, voices, speaks)
         elif audio_tag:
-            prompt, _ = enforce_audio_exact(prompt, audio_tag, audio_role,
-                                            subject_tag)
+            role = audio_role
+            if mode == story_modes.LIPSYNC and not on_camera:
+                role = "voice-over (off camera)"
+            prompt, _ = enforce_audio_exact(prompt, audio_tag, role,
+                                            performer or subject_tag)
 
         # The canonical wording wins outright. Asking every segment to describe
-        # the cast identically does not work; copying one block does.
+        # the cast identically does not work; copying one block does. Not
+        # engine.dedupe_subjects: it renumbers what it keeps from 1.
         shared = canonical_subjects(canon, cited_tags(prompt)) if canon else ""
-        prompt["subject_definitions"] = engine.dedupe_subjects(
-            shared or prompt["subject_definitions"])
+        prompt["subject_definitions"] = dedupe_definitions(
+            shared or prompt["subject_definitions"]) or "N/A"
 
         body = prompt["detailed_description"]
         if prefix:
@@ -1631,7 +2705,9 @@ class H3PlannerStoryPlanner:
             body = anchor_world(body, world_clause(story.get("fields") or {}),
                                 prefix)
             body = enforce_opening(body, seg.get("opens_from"), prefix)
-            body, dropped = trim_after_ending(body, seg.get("ends_with"))
+            # A planned shot is there because the director put it there.
+            body, dropped = (body, 0) if paced else trim_after_ending(
+                body, seg.get("ends_with"), seg.get("opens_from"))
             if dropped:
                 story.setdefault("trimmed", []).append(
                     "%s ran past its own ending and into the next segment: "
@@ -1640,19 +2716,61 @@ class H3PlannerStoryPlanner:
                     "action again."
                     % (seg["id"], dropped,
                        (seg.get("ends_with") or "")[:60]))
+        if not paced and mode in (story_modes.NATIVE, story_modes.NARRATOR,
+                                  story_modes.CLONE):
+            # Again, after the shot trims: a trimmed shot took seg_04's only
+            # line with it and the segment would have been silent.
+            probe = {"detailed_description": body}
+            probe, _again = story_modes.enforce_script(
+                probe, (seg.get("dialogue") or "").strip(),
+                self._speaker_label(seg, run.get("voices") or voices,
+                                    subject_tag),
+                hold=seg.get("link") == "continue")
+            body = probe["detailed_description"]
         body = renumber_shots(body)
-        body = engine.fix_shot_times(body, render)
+        # "At 0:03 000" and "At 0:08" (in a 5.2s clip) came back from qwen3-vl.
+        # The timing pass cannot read that form and left it, so a cut past the
+        # end of the clip reached H3. Written in the one form it reads first.
+        body = normalize_stamps(body)
+        body, folded = fold_shots(
+            body, len(seg["shots"]) if paced
+            else self._shot_budget(seg["target_duration"]))
+        if folded and story is not None:
+            story.setdefault("trimmed", []).append(
+                "%s had %d shot(s) more than a %.1fs clip holds; they were "
+                "folded into the last one" % (seg["id"], folded,
+                                             seg["target_duration"]))
+        pinned = shots.pin(body, seg) if paced else None
+        if pinned is None:
+            body = engine.fix_shot_times(body, render)
+            body = clamp_stamps(body, render)
+            if paced and story is not None:
+                story.setdefault("trimmed", []).append(
+                    "%s lost a planned shot while it was being checked, so its "
+                    "cuts are spaced evenly. Refine the card, or re-run with a "
+                    "new seed." % seg["id"])
+        # "The shot ends on hold at 00:00.980": a clock time in the prose
+        # reads to H3 like another cut. Only the shot headers carry time.
+        body = re.sub(r"\s+(?:at|until|by|from)\s+\d{1,2}:\d{2}(?:\.\d+)?(?=[\s.,;])",
+                      "", body) if pinned is None else pinned
         # The airlock hold is written here, after the creator's timing
         # pass, because that pass respaces shots evenly and would put the
         # first cut at the midpoint of the clip whatever we asked for.
-        if seg.get("link") == "continue":
+        if seg.get("link") == "continue" and pinned is None:
             body = self.enforce_hold(
                 body, self._hold_seconds(seg["target_duration"]), render)
         prompt["detailed_description"] = body
+        # What no shot shows leaves the definitions, summary and retention,
+        # and everything a shot does show gets its retention line.
+        prompt, _off = scope_to_shots(prompt)
+        prompt, _kept = complete_retention(prompt, jobs)
+        prompt["retention_analysis"] = one_line_per_audio(
+            prompt.get("retention_analysis"))
+        prompt = object_retention(prompt, run.get("names") or {})
 
-        rendered = engine.normalize_labels(
-            engine.render_full_ref(prompt, render), render)
-        parsed = splitter.parse_sections(rendered)
+        # The engine's render renumbers tags by first appearance, so the
+        # cast's <Picture 2> could come back as <Picture 1>. This keeps them.
+        parsed = render_keeping_labels(prompt, render)
         for key in SECTIONS:
             parsed.setdefault(key, "N/A")
         if invented:
@@ -1698,7 +2816,8 @@ class H3PlannerStoryPlanner:
     WORDS_PER_SECOND_TOTAL = 1.5
 
     @classmethod
-    def _dialogue_brief(cls, mode, rungs, total_seconds=30.0, voices=()):
+    def _dialogue_brief(cls, mode, rungs, total_seconds=30.0, voices=(),
+                        spec=None):
         """How much the beat sheet should be told about speech.
 
         Two budgets, and the total is the one that matters. Told only a
@@ -1708,7 +2827,8 @@ class H3PlannerStoryPlanner:
         if mode == "none":
             return ("DIALOGUE: nobody speaks. Leave every segment's dialogue "
                     'field as "".')
-        total_words = max(6, int(total_seconds * cls.WORDS_PER_SECOND_TOTAL))
+        rate = spec.words_per_second if spec else cls.WORDS_PER_SECOND_TOTAL
+        total_words = max(6, int(total_seconds * rate))
         per_rung = ", ".join(
             "%.0fs fits about %d" % (s, int(s * cls.WORDS_PER_SECOND_SPOKEN))
             for _, s in rungs[::2])
@@ -1725,6 +2845,21 @@ class H3PlannerStoryPlanner:
             # one line across five segments and gave it all to one character.
             return cls._conversation_brief(head, speakers, total_words,
                                            per_rung)
+        if spec is not None and not spec.commercial:
+            # A creator video or a story talks for most of its length; the
+            # commercial's silent middle and silent ending are wrong for it.
+            return "\n".join(filter(None, [
+                head,
+                "  BUDGET: about %d words across the WHOLE piece, not per "
+                "segment." % total_words,
+                "  Speak in the voice of the format above: natural, spoken "
+                "English, one thought per line.",
+                "  Silent segments are fine where the picture carries the "
+                "moment; no segment is filled to its limit.",
+                ("  CLOSING: " + spec.closing) if spec.closing else "",
+                "  The lines run consecutively as one continuous script.",
+                "  Per segment, if you do write a line: %s." % per_rung,
+            ]))
         return "\n".join([
             head,
             "  BUDGET: about %d words across the WHOLE piece — not per segment."
@@ -1813,7 +2948,7 @@ class H3PlannerStoryPlanner:
         return out
 
     @classmethod
-    def _script_shape(cls, segments, total_seconds):
+    def _script_shape(cls, segments, total_seconds, spec=None):
         """Is this a commercial script, or continuous narration?
 
         Checked in code because the budget is the instruction models ignore
@@ -1825,14 +2960,17 @@ class H3PlannerStoryPlanner:
         if not spoken:
             return out
         words = sum(len(s["dialogue"].split()) for s in spoken)
-        budget = max(6, int(total_seconds * cls.WORDS_PER_SECOND_TOTAL))
+        rate = spec.words_per_second if spec else cls.WORDS_PER_SECOND_TOTAL
+        budget = max(6, int(total_seconds * rate))
         if words > budget * 1.25:
             out.append(
-                "the script runs %d words across %.0fs; a written commercial "
-                "of that length carries about %d. It will play as continuous "
-                "narration with no room to breathe — cut roughly %d words, or "
-                "clear a segment entirely."
-                % (words, total_seconds, budget, words - budget))
+                "the script runs %d words across %.0fs; a %s of that length "
+                "carries about %d. It will play as continuous talk with no "
+                "room to breathe — cut roughly %d words, or clear a segment."
+                % (words, total_seconds, spec.name if spec else "commercial",
+                   budget, words - budget))
+        if spec is not None and not spec.commercial:
+            return out
         # Both notes below are advice for a commercial with a voice over
         # it. A scene of two people talking is allowed to talk throughout and
         # to end on a line, so they are skipped once more than one character
@@ -1926,7 +3064,9 @@ class H3PlannerStoryPlanner:
         for seg in segments:
             text = " ".join(filter(None, [seg.get("action"),
                                           seg.get("opens_from"),
-                                          seg.get("ends_with")]))
+                                          seg.get("ends_with")]
+                                   + [x.get("action")
+                                      for x in seg.get("shots") or []]))
             if text and "<" not in text:
                 out.append(seg["id"])
         return out
@@ -2145,15 +3285,24 @@ class H3PlannerStoryPlanner:
                 "              opens: %s" % (seg.get("opens_from") or "-"),
                 "              ends:  %s" % (seg.get("ends_with") or "-"),
             ]
-            if seg.get("dialogue"):
+            if seg.get("shots"):
+                for n, shot in enumerate(seg["shots"], 1):
+                    lines.append("              shot %d  at %5.2fs for %5.2fs  %s%s"
+                                 % (n, shot["start"], shot["seconds"],
+                                    shot["action"],
+                                    '  says: "%s"' % shot["dialogue"]
+                                    if shot["dialogue"] else ""))
+            elif seg.get("dialogue"):
                 lines.append('              says:  "%s"' % seg["dialogue"])
         return "\n".join(lines)
 
     @staticmethod
     def _report(timeline, project, prefix, world, cast_block, format, rungs,
                 calls, reused, failed, notes, total, elapsed,
-                audio_role="background only", voices=()):
+                audio_role="background only", voices=(), speech=None):
         segments = timeline["segments"]
+        speech_line = ("%s: %s" % (speech.mode, speech.label) if speech
+                       else "(not recorded)")
         planned = sum(s["target_duration"] for s in segments)
         rendered = sum(s["render_duration"] for s in segments)
         scenes = sorted({s.get("scene") for s in segments if s.get("scene")})
@@ -2166,16 +3315,26 @@ class H3PlannerStoryPlanner:
                            seg["target_duration"], seg["render_duration"],
                            seg["render_frames"], seg["link"],
                            "written" if seg.get("prompt") else "NOT WRITTEN"))
+            if seg.get("shots"):
+                rows[-1] += "  shots " + " + ".join(
+                    "%.1f" % x["seconds"] for x in seg["shots"])
+        cuts = [x["seconds"] for s in segments for x in s.get("shots") or []
+                if not x.get("hold")]
 
         return "\n".join([
             "%d segment(s) across %d scene(s) — %d written, %d reused, "
             "%d model call(s) in %.0fs"
             % (len(segments), len(scenes), written, reused, calls, elapsed),
             "format        %s" % format,
+            "speech        %s" % speech_line,
             "style prefix  %s" % (prefix or "(none)"),
             "world         %s" % ((world or "(none)").splitlines() or ["(none)"])[0][:88],
             "cast          %s" % (cast_block.replace("\n", " | ")[:88]),
             "clip lengths  %s" % ", ".join("%.3fs" % s for _, s in rungs),
+            "shots         %s" % (
+                "%d shots, %.1fs to %.1fs, %.1fs on average"
+                % (len(cuts), min(cuts), max(cuts), sum(cuts) / len(cuts))
+                if cuts else "not planned (min_shot_seconds is 0)"),
             "dialogue      %s" % (
                 "%d of %d segment(s) speak, %d words"
                 % (sum(1 for x in segments if x.get("dialogue")),

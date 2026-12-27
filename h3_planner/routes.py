@@ -23,6 +23,21 @@ def _project_names():
         return []
 
 
+_MEDIA_INFO = {}
+
+
+def _media_info(path):
+    from . import media
+    stat = os.stat(path)
+    key = (path, stat.st_mtime, stat.st_size)
+    if key not in _MEDIA_INFO:
+        info = media.probe_media(path)
+        info["peaks"] = media.audio_peaks(path) if info["has_audio"] else []
+        info["max_video_seconds"] = media.REF_VIDEO_SECONDS
+        _MEDIA_INFO[key] = info
+    return _MEDIA_INFO[key]
+
+
 def _decorate(project, timeline):
     """Attach clip info to each segment so the UI can draw a card.
 
@@ -71,6 +86,28 @@ def _decorate(project, timeline):
     return timeline
 
 
+def ollama_models(base_url, timeout=5.0):
+    """(names, error) for the models installed on an Ollama server.
+
+    Only http(s) URLs: the URL comes from a widget, and this runs on the
+    server, so a file:// or other scheme is refused rather than opened.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+    base = (base_url or "").strip().rstrip("/") or "http://127.0.0.1:11434"
+    if urllib.parse.urlparse(base).scheme not in ("http", "https"):
+        return [], "ollama_url must start with http:// or https://"
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as ex:
+        return [], "Ollama not reachable at %s (%s)" % (base, ex)
+    names = sorted({m.get("name") or m.get("model") or ""
+                    for m in data.get("models") or []} - {""})
+    return names, ""
+
+
 def register():
     try:
         from aiohttp import web
@@ -97,7 +134,9 @@ def register():
             return web.json_response({"segments": [], "project": "",
                                       "missing": True,
                                       "reason": "no project named"})
-        timeline = store.load(paths.timeline_path(project))
+        # load_live: a cancelled clip leaves `running` as soon as the cards
+        # refresh, not ten minutes later.
+        timeline = store.load_live(paths.timeline_path(project))
         if timeline is None:
             return web.json_response({"segments": [], "project": project,
                                       "missing": True})
@@ -159,6 +198,7 @@ def register():
         elif action == "reset_running":
             seg["state"] = store.PENDING
             seg["claimed_at"] = None
+            seg["claimed_by"] = None
         elif action == "refine":
             # The one action here that rewrites an authored field. It is
             # allowed because it edits the prompt the planner already
@@ -257,5 +297,31 @@ def register():
         return web.json_response({"files": [
             {"file": n, "kind": nodes_cast.kind_of(n)} for n in names
             if nodes_cast.kind_of(n) != "other"]})
+
+    @routes.get("/h3planner/media_info")
+    async def media_info(request):
+        """Length, sound or no sound, and a waveform, for one uploaded card."""
+        import asyncio
+        # basename: the board only ever names files in its own folder, and
+        # anything else must not be readable from a URL.
+        name = os.path.basename(request.query.get("file", ""))
+        path = os.path.join(paths.cast_dir(), name)
+        if not name or not os.path.isfile(path):
+            return web.json_response({"error": "file not found"}, status=404)
+        try:
+            info = await asyncio.get_running_loop().run_in_executor(
+                None, _media_info, path)
+        except Exception as ex:
+            return web.json_response({"error": str(ex)[-300:]}, status=500)
+        return web.json_response(info)
+
+    @routes.get("/h3planner/ollama_models")
+    async def list_ollama_models(request):
+        import asyncio
+        # urllib blocks; off the event loop so a dead server cannot freeze
+        # the whole UI for the length of the timeout.
+        names, error = await asyncio.get_running_loop().run_in_executor(
+            None, ollama_models, request.query.get("url", ""))
+        return web.json_response({"models": names, "error": error})
 
     print("[H3Planner] routes registered")

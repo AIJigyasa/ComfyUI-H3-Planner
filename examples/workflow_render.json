@@ -104,7 +104,7 @@
     "inputs": {
       "noise_seed": [
         "303",
-        6
+        5
       ]
     },
     "class_type": "RandomNoise",
@@ -120,15 +120,15 @@
       ],
       "width": [
         "303",
-        3
+        2
       ],
       "height": [
         "303",
-        4
+        3
       ],
       "length": [
         "303",
-        2
+        1
       ],
       "ref_image_size": "match",
       "clip": [
@@ -165,7 +165,7 @@
     "inputs": {
       "value": [
         "303",
-        1
+        0
       ]
     },
     "class_type": "PrimitiveStringMultiline",
@@ -177,11 +177,11 @@
     "inputs": {
       "width": [
         "303",
-        3
+        2
       ],
       "height": [
         "303",
-        4
+        3
       ],
       "upscale_method": "lanczos",
       "keep_proportion": "resize",
@@ -296,7 +296,7 @@
       "purge_models": true,
       "anything": [
         "303",
-        9
+        8
       ]
     },
     "class_type": "LayerUtility: PurgeVRAM",
@@ -364,7 +364,7 @@
       "output": "",
       "source": [
         "303",
-        9
+        8
       ]
     },
     "class_type": "Display Any (rgthree)",
@@ -417,7 +417,7 @@
     "inputs": {
       "noise_seed": [
         "303",
-        7
+        6
       ]
     },
     "class_type": "RandomNoise",
@@ -674,29 +674,15 @@
   },
   "303": {
     "inputs": {
-      "project": [
-        "300",
-        0
-      ],
-      "timeline": [
+      "shot": [
         "302",
-        0
+        3
       ],
-      "mode": "next_pending",
-      "manual_index": 1,
-      "range_start": 1,
-      "range_end": 0,
-      "force_rerender": false,
-      "prompt_format": "full_reference_6",
-      "reset_stuck": false,
-      "cast": [
-        "301",
-        0
-      ]
+      "prompt_format": "full_reference_6"
     },
-    "class_type": "H3PlannerDispatcher",
+    "class_type": "H3PlannerShotOutputs",
     "_meta": {
-      "title": "H3 Shot Dispatcher"
+      "title": "H3 Shot Outputs"
     }
   },
   "304": {
@@ -706,8 +692,8 @@
         9
       ],
       "shot": [
-        "303",
-        0
+        "302",
+        3
       ],
       "pad_short": true,
       "offset_seconds": 0.0
@@ -720,8 +706,8 @@
   "309": {
     "inputs": {
       "shot": [
-        "303",
-        0
+        "302",
+        3
       ],
       "latent": [
         "220",
@@ -787,11 +773,11 @@
       ],
       "width": [
         "303",
-        3
+        2
       ],
       "height": [
         "303",
-        4
+        3
       ],
       "upscale_method": "lanczos",
       "keep_proportion": "resize",

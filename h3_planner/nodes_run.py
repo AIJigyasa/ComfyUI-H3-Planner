@@ -1,4 +1,4 @@
-"""Runtime nodes: Dispatcher, Track Slice, Vault Write, Stitcher."""
+"""Runtime nodes: Shot Outputs, Track Slice, Vault Write, Stitcher."""
 
 import json
 import os
@@ -6,6 +6,7 @@ import time
 import urllib.request
 
 from . import ladder, media, paths, store, vault
+from . import live as run_state      # `live` is the timeline in this file
 from .nodes_plan import CATEGORY, flatten_prompt
 
 try:
@@ -39,199 +40,249 @@ def _blocked(count, message):
 
 # --------------------------------------------------------------------------
 
-class H3PlannerDispatcher:
-    """Hand the sampler exactly one segment per queue run.
+def selection_ids(timeline, mode, manual_index, range_start, range_end, seg):
+    """Ids of the segments a render selection covers, in timeline order."""
+    segments = timeline["segments"]
+    if mode == "manual_index":
+        return [seg["id"]]
+    if mode == "range":
+        a = max(1, int(range_start)) - 1
+        b = (len(segments) if int(range_end) <= 0
+             else min(len(segments), int(range_end)))
+        return [s["id"] for s in segments[a:b]]
+    if mode == "failed_only":
+        return [s["id"] for s in segments
+                if s.get("state") == store.FAILED or s["id"] == seg["id"]]
+    return [s["id"] for s in segments]
 
-    The cursor is a state machine, not a counter. This node claims the first
-    segment that has no clip for the current pass and marks it running; Vault
-    Write is what completes it. So queueing forty runs against a twelve-segment
-    timeline renders twelve and no-ops the rest, an interrupted render resumes
-    where it stopped, and nothing is ever rendered twice.
+
+def _eta_line(timeline, pass_name):
+    """What is left, from measured rate — including the run starting now."""
+    seconds, samples = store.eta(timeline, pass_name)
+    if not seconds:
+        return "  (timing after the first segment finishes)"
+    return "  ~%s of rendering left%s" % (
+        store.format_duration(seconds),
+        "" if samples > 1 else " (from one segment so far)")
+
+
+def load_first_frame(path):
+    """The chained first frame as an IMAGE, or None."""
+    if not path:
+        return None
+    try:
+        import numpy as np
+        import torch
+        from PIL import Image
+        arr = np.asarray(Image.open(path).convert("RGB"),
+                         dtype=np.float32) / 255.0
+        return torch.from_numpy(arr).unsqueeze(0)
+    except Exception as ex:
+        print("[H3Planner] first frame unreadable (%s): %s" % (path, ex))
+        return None
+
+
+def sampler_values(shot, prompt_format):
+    """The nine values the sampler reads, in H3 Shot Outputs' order."""
+    return (flatten_prompt(shot["prompt"], prompt_format),
+            int(shot["render_frames"]), int(shot["width"]),
+            int(shot["height"]), float(shot["fps"]), int(shot["seed"]),
+            int(shot["refine_seed"]),
+            load_first_frame(shot.get("first_frame_path")),
+            shot.get("info", ""))
+
+
+_claimed_this_run = {}
+
+
+def claim_shot(project, timeline, mode, manual_index, range_start, range_end,
+           force_rerender, reset_stuck=False):
+    """Claim the segment this run renders. Returns (shot, None) or (None, why).
+
+    The H3 Timeline calls this when its `shot` output is wired.
+    """
+    tl_path = project["timeline_path"]
+    pass_name = project["render_pass"]
+
+    # One clip per run. A graph with two nodes claiming from one project held
+    # two clips: one rendered, the other sat on `running` with nothing ever
+    # rendering it.
+    run_id, _ = run_state.context()
+    run_key = (run_id, tl_path, pass_name)
+    if run_id is not None and run_key in _claimed_this_run:
+        shot = _claimed_this_run[run_key]
+        print("[H3Planner] this run already renders %s, so it is handed out "
+              "again. Two H3 Timelines on this project are active; one is "
+              "enough." % shot["segment_id"])
+        return dict(shot), None
+
+    # Always work from disk: earlier runs in this queue have moved it on.
+    live = store.load_live(tl_path)
+    if live is None:
+        live = timeline
+        store.save(tl_path, live)
+    revived = (store.unstick(live) if reset_stuck
+               else store.sweep_stale(live, project.get("stale_seconds", 600)))
+    if revived:
+        print("[H3Planner] returned to pending: %s" % ", ".join(revived))
+        store.save(tl_path, live)
+
+    seg, why = store.select(live, pass_name, mode, manual_index,
+                            range_start, range_end)
+    if seg is None:
+        # Say exactly why. "Nothing to render" while segments sit on
+        # `running` looks identical to "all done" from the outside, and
+        # that is what a stalled queue feels like.
+        c = store.counts(live, pass_name)
+        detail = ", ".join("%d %s" % (c[k], k) for k in
+                           ("done", "pending", "running", "failed", "locked")
+                           if c[k])
+        if c["running"]:
+            hint = ("%d segment(s) are still marked running from an earlier "
+                    "run. Tick reset_stuck on this node to free them."
+                    % c["running"])
+        elif c["failed"]:
+            hint = ("Set render to 'failed only' on the H3 Timeline "
+                    "to retry them.")
+        elif c["done"] == c["total"] and pass_name == "draft":
+            hint = ("This pass is finished. Switch H3 Project render_pass "
+                    "to 'final' to upscale them, or hit Redo on a card to "
+                    "reshoot one.")
+        elif c["done"] == c["total"]:
+            hint = ("This pass is finished — stitch it, or hit Redo on a "
+                    "card to reshoot one.")
+        elif c["locked"]:
+            hint = "The rest are locked. Unlock a card to render it."
+        else:
+            hint = ""
+
+        message = "\n".join(filter(None, [
+            "Nothing to render.",
+            "%s: %s of %d" % (pass_name, detail, c["total"]),
+            why,
+            hint,
+        ]))
+        return None, message
+
+    scope = selection_ids(live, mode, manual_index, range_start,
+                          range_end, seg)
+
+    force = force_rerender or (mode == "manual_index"
+                               and bool(seg.get("clips", {}).get(pass_name)))
+
+    frames = ladder.snap_frames(
+        seg["target_duration"], project["fps"],
+        modulus=project["frame_modulus"],
+        remainder=project["frame_remainder"],
+        minimum=project["frame_minimum"], direction=project["snap"])
+    render_seconds = frames / float(project["fps"])
+
+    live, seg = store.claim(tl_path, seg["id"], pass_name, force=force,
+                            render_frames=frames,
+                            render_duration=render_seconds)
+
+    first_frame_path = ""
+    if seg.get("first_frame_path"):
+        first_frame_path = seg["first_frame_path"]
+        if not os.path.isabs(first_frame_path):
+            first_frame_path = os.path.join(
+                paths.frames_dir(project["name"]), first_frame_path)
+
+    shot = {
+        "project": project["name"],
+        "timeline_path": tl_path,
+        "segment_id": seg["id"],
+        "index": seg["index"],
+        "pass": pass_name,
+        "take": int(seg.get("take", 0)),
+        "seed": seg["seed"],
+        "refine_seed": seg["refine_seed"],
+        "fps": float(project["fps"]),
+        "target_duration": seg["target_duration"],
+        "render_frames": frames,
+        "render_duration": render_seconds,
+        "pass_mode": project.get("pass_mode", pass_name),
+        "audio_start": seg.get("audio_start"),
+        "link": seg.get("link", "cut"),
+        "spec_hash": seg.get("spec_hash", ""),
+        # What H3 Shot Outputs hands the sampler, so the Timeline needs
+        # one wire instead of ten.
+        "prompt": seg["prompt"],
+        "width": int(project["width"]),
+        "height": int(project["height"]),
+        "first_frame_path": first_frame_path,
+        # The segments this selection covers. Auto-advance stops when
+        # these are done; it used to look at the whole timeline, so a
+        # range of 3..5 carried straight on into 6.
+        "scope": scope,
+    }
+
+    done, total, _ = store.progress(live, pass_name)
+    overshoot = render_seconds - seg["target_duration"]
+    info = "\n".join([
+        "segment  %s (%d of %d)  beat %s" % (seg["id"], seg["index"] + 1,
+                                             total, seg.get("beat") or "-"),
+        "pass     %s (mode %s) take %d   base %dx%d @ %.2f MP -> %.2f MP"
+        % (pass_name, project.get("pass_mode", pass_name), shot["take"],
+           project["width"], project["height"], project["megapixels"],
+           project.get("upscale_megapixels", project["megapixels"])),
+        "length   %d frames = %.3fs  (planned %.3fs, stitcher trims %.3fs)"
+        % (frames, render_seconds, seg["target_duration"], overshoot),
+        "seeds    %d / %d" % (seg["seed"], seg["refine_seed"]),
+        "audio    %s" % ("from %.3fs" % seg["audio_start"]
+                         if seg.get("audio_start") is not None else "none"),
+        "progress %d/%d %s clips before this run  (%s)"
+        % (done, total, pass_name, why),
+        "remaining%s" % _eta_line(live, pass_name),
+    ])
+    print("[H3Planner] rendering %s (%s pass, %d frames)"
+          % (seg["id"], pass_name, frames))
+
+    shot["info"] = info
+    if run_id is not None:
+        while len(_claimed_this_run) > 32:
+            _claimed_this_run.pop(next(iter(_claimed_this_run)))
+        _claimed_this_run[run_key] = dict(shot)
+    return shot, None
+
+
+# --------------------------------------------------------------------------
+
+class H3PlannerShotOutputs:
+    """Unpack the H3 Timeline's `shot` into the values the sampler reads.
+
+    One `shot` wire comes from the Timeline instead of ten. Put this beside the sampler; Pass Gate, Track Slice and
+    Vault Write still take `shot` straight from the Timeline. When nothing is
+    left to render the Timeline blocks `shot`, and this node and everything
+    after it are skipped without an error.
     """
 
-    # Ten, and every one is meant to be wired. Anything that was only
-    # informational (megapixels, pass, audio_start, render_seconds) moved into
-    # `info` or travels inside `shot`.
-    OUTPUTS = ("H3_SHOT", "STRING", "INT", "INT", "INT", "FLOAT",
-               "INT", "INT", "IMAGE", "STRING")
-    NAMES = ("shot", "prompt", "length", "width", "height", "fps",
-             "seed", "refine_seed", "first_frame", "info")
+    OUTPUTS = ("STRING", "INT", "INT", "INT", "FLOAT", "INT", "INT", "IMAGE",
+               "STRING")
+    NAMES = ("prompt", "length", "width", "height", "fps", "seed",
+             "refine_seed", "first_frame", "info")
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "project": ("H3_PROJECT",),
-                "timeline": ("H3_TIMELINE",),
-                "mode": (["next_pending", "manual_index", "range",
-                          "failed_only"], {"default": "next_pending"}),
-                "manual_index": ("INT", {"default": 1, "min": 1, "max": 9999}),
-                "range_start": ("INT", {"default": 1, "min": 1, "max": 9999}),
-                "range_end": ("INT", {"default": 0, "min": 0, "max": 9999,
-                                      "tooltip": "0 = to the end"}),
-                "force_rerender": ("BOOLEAN", {"default": False,
-                                               "tooltip": "discard the stored clip for this pass and shoot another take"}),
+                "shot": ("H3_SHOT", {"tooltip": "from the H3 Timeline"}),
                 "prompt_format": (["full_reference_6", "video_3field", "flat"],
                                   {"default": "full_reference_6"}),
-                "reset_stuck": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "force every segment stuck on 'running' back to pending. A cancelled or crashed run leaves one behind, and enough of those stall the queue."}),
             },
-            "optional": {"cast": ("H3_CAST",)},
         }
 
     RETURN_TYPES = OUTPUTS
     RETURN_NAMES = NAMES
-    FUNCTION = "dispatch"
+    FUNCTION = "unpack"
     CATEGORY = CATEGORY
-    # An output node so it still runs — and still reports — when everything
-    # downstream of it is blocked.
-    OUTPUT_NODE = True
 
-    @classmethod
-    def IS_CHANGED(cls, **kwargs):
-        return store.run_token()  # must re-run every queue to advance the cursor
-
-    def dispatch(self, project, timeline, mode, manual_index, range_start,
-                 range_end, force_rerender, prompt_format, reset_stuck=False,
-                 cast=None):
-        n = len(self.OUTPUTS)
-        tl_path = project["timeline_path"]
-        pass_name = project["render_pass"]
-
-        # Always work from disk: earlier runs in this queue have moved it on.
-        live = store.load(tl_path)
-        if live is None:
-            live = timeline
-            store.save(tl_path, live)
-        revived = (store.unstick(live) if reset_stuck
-                   else store.sweep_stale(live, project.get("stale_seconds", 600)))
-        if revived:
-            print("[H3Planner] returned to pending: %s" % ", ".join(revived))
-            store.save(tl_path, live)
-
-        seg, why = store.select(live, pass_name, mode, manual_index,
-                                range_start, range_end)
-        if seg is None:
-            # Say exactly why. "Nothing to render" while segments sit on
-            # `running` looks identical to "all done" from the outside, and
-            # that is what a stalled queue feels like.
-            c = store.counts(live, pass_name)
-            detail = ", ".join("%d %s" % (c[k], k) for k in
-                               ("done", "pending", "running", "failed", "locked")
-                               if c[k])
-            if c["running"]:
-                hint = ("%d segment(s) are still marked running from an earlier "
-                        "run. Tick reset_stuck on this node to free them."
-                        % c["running"])
-            elif c["failed"]:
-                hint = "Set mode to failed_only to retry them."
-            elif c["done"] == c["total"] and pass_name == "draft":
-                hint = ("This pass is finished. Switch H3 Project render_pass "
-                        "to 'final' to upscale them, or hit Redo on a card to "
-                        "reshoot one.")
-            elif c["done"] == c["total"]:
-                hint = ("This pass is finished — stitch it, or hit Redo on a "
-                        "card to reshoot one.")
-            elif c["locked"]:
-                hint = "The rest are locked. Unlock a card to render it."
-            else:
-                hint = ""
-
-            message = "\n".join(filter(None, [
-                "Nothing to render.",
-                "%s: %s of %d" % (pass_name, detail, c["total"]),
-                why,
-                hint,
-            ]))
-            return _blocked(n, message)
-
-        force = force_rerender or (mode == "manual_index"
-                                   and bool(seg.get("clips", {}).get(pass_name)))
-
-        frames = ladder.snap_frames(
-            seg["target_duration"], project["fps"],
-            modulus=project["frame_modulus"],
-            remainder=project["frame_remainder"],
-            minimum=project["frame_minimum"], direction=project["snap"])
-        render_seconds = frames / float(project["fps"])
-
-        live, seg = store.claim(tl_path, seg["id"], pass_name, force=force,
-                                render_frames=frames,
-                                render_duration=render_seconds)
-
-        prompt = flatten_prompt(seg["prompt"], prompt_format)
-
-        first_frame = None
-        if seg.get("first_frame_path"):
-            fp = seg["first_frame_path"]
-            if not os.path.isabs(fp):
-                fp = os.path.join(paths.frames_dir(project["name"]), fp)
-            try:
-                import numpy as np
-                import torch
-                from PIL import Image
-                arr = np.asarray(Image.open(fp).convert("RGB"),
-                                 dtype=np.float32) / 255.0
-                first_frame = torch.from_numpy(arr).unsqueeze(0)
-            except Exception as ex:
-                print("[H3Planner] first frame unreadable (%s): %s" % (fp, ex))
-
-        shot = {
-            "project": project["name"],
-            "timeline_path": tl_path,
-            "segment_id": seg["id"],
-            "index": seg["index"],
-            "pass": pass_name,
-            "take": int(seg.get("take", 0)),
-            "seed": seg["seed"],
-            "refine_seed": seg["refine_seed"],
-            "fps": float(project["fps"]),
-            "target_duration": seg["target_duration"],
-            "render_frames": frames,
-            "render_duration": render_seconds,
-            "pass_mode": project.get("pass_mode", pass_name),
-            "audio_start": seg.get("audio_start"),
-            "link": seg.get("link", "cut"),
-            "spec_hash": seg.get("spec_hash", ""),
-        }
-
-        done, total, _ = store.progress(live, pass_name)
-        overshoot = render_seconds - seg["target_duration"]
-        info = "\n".join([
-            "segment  %s (%d of %d)  beat %s" % (seg["id"], seg["index"] + 1,
-                                                 total, seg.get("beat") or "-"),
-            "pass     %s (mode %s) take %d   base %dx%d @ %.2f MP -> %.2f MP"
-            % (pass_name, project.get("pass_mode", pass_name), shot["take"],
-               project["width"], project["height"], project["megapixels"],
-               project.get("upscale_megapixels", project["megapixels"])),
-            "length   %d frames = %.3fs  (planned %.3fs, stitcher trims %.3fs)"
-            % (frames, render_seconds, seg["target_duration"], overshoot),
-            "seeds    %d / %d" % (seg["seed"], seg["refine_seed"]),
-            "audio    %s" % ("from %.3fs" % seg["audio_start"]
-                             if seg.get("audio_start") is not None else "none"),
-            "progress %d/%d %s clips before this run  (%s)"
-            % (done, total, pass_name, why),
-            "remaining%s" % self._eta_line(live, pass_name),
-        ])
-        print("[H3Planner] rendering %s (%s pass, %d frames)"
-              % (seg["id"], pass_name, frames))
-
-        return {"ui": {"text": [info]},
-                "result": (shot, prompt, frames, project["width"],
-                           project["height"], float(project["fps"]),
-                           int(seg["seed"]), int(seg["refine_seed"]),
-                           first_frame, info)}
-
-    @staticmethod
-    def _eta_line(timeline, pass_name):
-        """What is left, from measured rate — including the run starting now."""
-        seconds, samples = store.eta(timeline, pass_name)
-        if not seconds:
-            return "  (timing after the first segment finishes)"
-        return "  ~%s of rendering left%s" % (
-            store.format_duration(seconds),
-            "" if samples > 1 else " (from one segment so far)")
+    def unpack(self, shot, prompt_format):
+        if "prompt" not in shot:
+            raise ValueError(
+                "this shot carries no prompt. Take `shot` from the H3 "
+                "Timeline.")
+        return sampler_values(shot, prompt_format)
 
 
 # --------------------------------------------------------------------------
@@ -367,6 +418,25 @@ class H3PlannerTrackSlice:
 
 # --------------------------------------------------------------------------
 
+def requeue_graph(prompt_graph):
+    """A copy of the running prompt that is safe to queue again.
+
+    ComfyUI stores each node's IS_CHANGED result inside the prompt it is
+    executing, as an "is_changed" key, and a prompt that arrives with that key
+    already present is trusted instead of asking the node again. Auto-advance
+    queued the running prompt as it was, old tokens included, so the
+    dispatching node looked unchanged, was served from cache, and handed over the
+    segment just rendered: every auto-queued run stored the same segment
+    twice and the loop guard stopped the queue.
+    """
+    clean = {}
+    for node_id, node in (prompt_graph or {}).items():
+        if isinstance(node, dict):
+            node = {k: v for k, v in node.items() if k != "is_changed"}
+        clean[node_id] = node
+    return clean
+
+
 class H3PlannerVaultWrite:
     """Store the rendered segment and advance the timeline.
 
@@ -386,7 +456,13 @@ class H3PlannerVaultWrite:
                                              "tooltip": "queue the next segment automatically until the timeline is done"}),
                 "max_auto_runs": ("INT", {"default": 24, "min": 1, "max": 999}),
             },
-            "optional": {"audio": ("AUDIO",)},
+            "optional": {
+                "audio": ("AUDIO",),
+                # Last: workflows save values by position.
+                "save_clip": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "off = skip this node: the clip is not stored, the segment stays pending and auto-advance does not run. The images still pass through."}),
+            },
             "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
         }
 
@@ -401,11 +477,20 @@ class H3PlannerVaultWrite:
         return store.run_token()
 
     def write(self, shot, images, save_last_frame, auto_advance,
-              max_auto_runs, audio=None, prompt=None, extra_pnginfo=None):
+              max_auto_runs, audio=None, prompt=None, extra_pnginfo=None,
+              save_clip=True):
         project = shot["project"]
         seg_id = shot["segment_id"]
         pass_name = shot["pass"]
         tl_path = shot["timeline_path"]
+
+        if not save_clip:
+            store.release(tl_path, seg_id)
+            status = ("save_clip is off: %s was rendered but not stored, so it "
+                      "is still pending and auto-advance did not run. Turn "
+                      "save_clip on to keep clips." % seg_id)
+            print("[H3Planner] %s" % status)
+            return {"ui": {"text": [status]}, "result": (status, "", images)}
 
         try:
             entry = vault.store(
@@ -442,7 +527,8 @@ class H3PlannerVaultWrite:
         if auto_advance:
             lines.append(self._auto_advance(
                 timeline, pass_name, prompt, max_auto_runs,
-                key=(tl_path, seg_id, pass_name, entry["take"])))
+                key=(tl_path, seg_id, pass_name, entry["take"]),
+                scope=shot.get("scope")))
         elif done < total:
             left, samples = store.eta(timeline, pass_name)
             lines.append("queue again for the next segment (%d left%s)"
@@ -476,35 +562,44 @@ class H3PlannerVaultWrite:
             store.save(tl_path, timeline)
         print("[H3Planner] %s will start from %s" % (nxt["id"], name))
 
-    # Seatbelt against the runaway. If the executor ever serves the dispatcher
+    # Seatbelt against the runaway (still kept after requeue_graph fixed the
+    # cause below). If the executor ever serves the dispatcher
     # from cache again, this node re-stores the SAME segment and would queue
     # another run for it, forever. Refusing to advance twice for one segment
     # stops that dead even if the cause comes back.
     _last_advanced = {}
 
     def _auto_advance(self, timeline, pass_name, prompt_graph, max_auto_runs,
-                      key=None):
+                      key=None, scope=None):
+        # Only the segments the render selection covers: one segment, or a
+        # range picked on the cards, stops at its end instead of running on
+        # into the rest of the timeline.
+        wanted = set(scope) if scope else None
         outstanding = [s for s in timeline["segments"]
-                       if store.is_outstanding(s, pass_name)]
+                       if store.is_outstanding(s, pass_name)
+                       and (wanted is None or s["id"] in wanted)]
         if not outstanding:
+            if wanted is not None and len(wanted) < len(timeline["segments"]):
+                return ("auto-advance: the selected segment(s) are done, "
+                        "stopping")
             return "auto-advance: timeline complete, stopping"
 
         if key is not None:
             path = key[0]
             if self._last_advanced.get(path) == key:
-                # This used to blame ComfyUI's cache, which cost an afternoon
-                # looking in the wrong place. The usual cause is upstream: a
-                # planner in the render graph rewrites the prompts every queue,
-                # the timeline discards the clip that no longer matches, and
-                # this segment becomes outstanding again seconds after it was
-                # rendered.
+                # Two causes have produced this. A planner in the render graph
+                # rewriting prompts, so the timeline discards the fresh clip;
+                # and a re-queued prompt carrying ComfyUI's stored IS_CHANGED
+                # tokens, so the dispatcher was served from cache (fixed in
+                # requeue_graph). The message names both rather than one.
                 return ("auto-advance STOPPED: %s was stored twice in a row, so "
-                        "advancing would loop forever. Something is putting it "
-                        "back to pending after each render — check the H3 "
-                        "Timeline report for DISCARDED clips, which means a "
-                        "node upstream is rewriting the prompts on every queue "
-                        "(a planner in the render graph with reuse_existing "
-                        "OFF does this). Queue manually until it is fixed."
+                        "advancing would loop forever. Either something put it "
+                        "back to pending — look for DISCARDED clips in the H3 "
+                        "Timeline report (a planner in the render graph with "
+                        "reuse_existing OFF does this) — or, if there are none, "
+                        "the H3 Timeline did not run and handed over the "
+                        "same segment again (the log has no 'rendering' line "
+                        "for this run). Queue manually until it is fixed."
                         % key[1])
             self._last_advanced[path] = key
         if prompt_graph is None:
@@ -525,7 +620,7 @@ class H3PlannerVaultWrite:
 
             port = getattr(server, "port", 8188) or 8188
             body = json.dumps({
-                "prompt": prompt_graph,
+                "prompt": requeue_graph(prompt_graph),
                 "client_id": "h3planner-auto",
             }).encode("utf-8")
             req = urllib.request.Request(
@@ -570,6 +665,10 @@ class H3PlannerStitch:
             "optional": {
                 "music_track": ("AUDIO", {
                     "tooltip": "the full reference track, straight off the Cast Board"}),
+                # Last: workflows save values by position.
+                "join_clips": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "off = skip this node: nothing is joined and nothing after it runs"}),
             },
         }
 
@@ -586,7 +685,13 @@ class H3PlannerStitch:
 
     def stitch(self, project, timeline, prefer, trim_to_plan, filename_prefix,
                min_clips, contact_sheet, audio="from clips",
-               music_track=None):
+               music_track=None, join_clips=True):
+        if not join_clips:
+            status = "join_clips is off: the clips were not joined."
+            blank = (ExecutionBlocker(None) if ExecutionBlocker is not None
+                     else None)
+            return {"ui": {"text": [status]},
+                    "result": ("", "", 0.0, status, blank)}
         name = project["name"]
         live = store.load(project["timeline_path"]) or timeline
         # 0 means "all of them", so the node can be left wired into the render
@@ -625,6 +730,7 @@ class H3PlannerStitch:
             duration = min(duration, entry["duration"])
             clips.append({"path": vault.abs_path(name, entry),
                           "duration": duration,
+                          "frames": entry.get("frames"),
                           "width": entry.get("width", 0),
                           "height": entry.get("height", 0),
                           "has_audio": entry.get("has_audio", False)})
@@ -748,7 +854,7 @@ class H3PlannerStitch:
 
 
 NODE_CLASS_MAPPINGS = {
-    "H3PlannerDispatcher": H3PlannerDispatcher,
+    "H3PlannerShotOutputs": H3PlannerShotOutputs,
     "H3PlannerPassGate": H3PlannerPassGate,
     "H3PlannerTrackSlice": H3PlannerTrackSlice,
     "H3PlannerVaultWrite": H3PlannerVaultWrite,
@@ -756,7 +862,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3PlannerDispatcher": "H3 Shot Dispatcher",
+    "H3PlannerShotOutputs": "H3 Shot Outputs",
     "H3PlannerPassGate": "H3 Pass Gate",
     "H3PlannerTrackSlice": "H3 Track Slice",
     "H3PlannerVaultWrite": "H3 Vault Write",

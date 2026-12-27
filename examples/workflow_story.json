@@ -42,8 +42,7 @@
       "min_segment_seconds": 5.0,
       "max_segment_seconds": 10.0,
       "format": "cinematic ad",
-      "dialogue": "spoken lines",
-      "audio_role": "performed on camera",
+      "dialogue": "recording - lip-synced on camera",
       "window": 4,
       "single_call_max": 8,
       "chain_first_frames": false,
@@ -63,7 +62,8 @@
       "max_output_tokens": 8192,
       "num_ctx": 16384,
       "keep_alive": "10m",
-      "request_timeout": 900
+      "request_timeout": 900,
+      "style_direction": ""
     },
     "class_type": "H3PlannerStoryPlanner",
     "_meta": {

@@ -38,14 +38,16 @@ MAX_VIDEO_INPUTS = 4
 
 MAX_SLOTS = MAX_IMAGE_SLOTS     # the old name, kept for anything importing it
 
-# role -> H3 tag kind
+# role -> H3 tag kind. Every image is a <Picture N>: the role only labels
+# what the picture is for. <Subject N> is not an asset, it is a person or
+# object the analysis finds INSIDE a picture, and one picture can hold many.
 ROLE_TAGS = {
-    "character": "Subject",
-    "product": "Subject",
-    "style": "Subject",
-    "wardrobe": "Subject",
-    "environment": "Subject",
-    "prop": "Subject",
+    "character": "Picture",
+    "product": "Picture",
+    "style": "Picture",
+    "wardrobe": "Picture",
+    "environment": "Picture",
+    "prop": "Picture",
     "first_frame": "Picture",
     "last_frame": "Picture",
     "keyframe": "Picture",
@@ -125,11 +127,55 @@ def trim_of(entry):
     return (start or 0.0), end
 
 
+MIN_SPEED, MAX_SPEED = 0.5, 2.0
+
+
+def speed_of(entry):
+    """Playback speed for one card, 1.0 when it has none.
+
+    Raises on anything outside the range the card offers, so a hand-edited
+    value is reported rather than quietly bent to fit.
+    """
+    raw = entry.get("speed")
+    if raw in (None, "", False):
+        return 1.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("speed %r is not a number" % (raw,))
+    if not MIN_SPEED <= value <= MAX_SPEED:
+        raise ValueError("speed %gx is outside %gx to %gx"
+                         % (value, MIN_SPEED, MAX_SPEED))
+    return value
+
+
+def number_audio(members, counters):
+    """Number the <Audio N> tags the way the H3 sampler will.
+
+    It labels each reference video's soundtrack before any standalone audio,
+    so with a soundtrack in play the first audio card is <Audio 2>, not
+    <Audio 1>. Numbering cards first reads more naturally and would point
+    every citation at the wrong track.
+
+    Soundtracks stay LAST in the list all the same: everything downstream
+    takes the first Audio member as the recording the piece is built on, and
+    that is the voice or song on an audio card, not a clip's own sound.
+    """
+    sounds = [m for m in members if m.get("soundtrack_of")]
+    cards = [m for m in members
+             if m["kind"] == "Audio" and not m.get("soundtrack_of")]
+    for n, m in enumerate(sounds + cards, start=1):
+        m["number"] = n
+        m["tag"] = "<Audio %d>" % n
+    counters["Audio"] = len(sounds) + len(cards)
+
+
 def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
     """The whole board: cards plus wired references, tagged and numbered.
 
-    Returns ``(cast, images, audios, videos, report)`` with the three lists
-    already padded to their output slot counts.
+    Returns ``(cast, images, audios, videos, video_audios, report)`` with the
+    lists already padded to their output slot counts. ``video_audios`` runs
+    parallel to ``videos``: slot N is the sound of video N, or None.
     """
     try:
         doc = json.loads(cast_json or "{}")
@@ -140,6 +186,7 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
     root = paths.cast_dir()
     members, notes = [], []
     images, audios, videos, video_paths = [], [], [], []
+    video_audios, soundtracks = [], []
     counters = {"Subject": 0, "Picture": 0, "Video": 0, "Audio": 0}
 
     def full(bucket, limit, what, key):
@@ -181,6 +228,11 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
         except ValueError as ex:
             notes.append("%s: %s — trim ignored" % (key, ex))
             start, end = 0.0, None
+        try:
+            speed = speed_of(entry)
+        except ValueError as ex:
+            notes.append("%s: %s — playing at 1x" % (key, ex))
+            speed = 1.0
 
         asset_kind = kind_of(filename)
         if kind in ("Subject", "Picture"):
@@ -201,7 +253,7 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
                 continue
             try:
                 audios.append(media.load_audio_file(path, start=start,
-                                                    end=end))
+                                                    end=end, speed=speed))
             except Exception as ex:
                 notes.append("%s: could not decode %s (%s)"
                              % (key, filename, ex))
@@ -211,7 +263,7 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
                 continue
             try:
                 videos.append(media.decode_video(path, start=start,
-                                                 end=end))
+                                                 end=end, speed=speed))
                 video_paths.append(path)
             except Exception as ex:
                 # The path still reaches the prompt bridge, so a video that
@@ -220,6 +272,30 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
                              "decoded (%s)" % (key, filename, ex))
                 videos.append(None)
                 video_paths.append(path)
+            video_audios.append(None)
+            # Same window as the frames, cap included, so they end together.
+            if entry.get("sound") and videos[-1] is not None:
+                try:
+                    video_audios[-1] = media.load_audio_file(
+                        path, start=start, speed=speed,
+                        end=media.kept_video_end(start, end, speed))
+                except Exception as ex:
+                    notes.append(
+                        "%s: \"Use sound\" is on but no sound could be read "
+                        "from %s, so video_audio_%d is empty and has no tag "
+                        "(%s)" % (key, filename, len(videos),
+                                  str(ex).strip().splitlines()[-1][:160]))
+                else:
+                    soundtracks.append({
+                        "slot": 0, "key": "%s_sound" % key, "role": "audio",
+                        "note": "the sound of <Video %d>" % len(videos),
+                        "kind": "Audio", "number": 0, "tag": "",
+                        "file": filename,
+                        "trim": [start, end] if (start or end) else None,
+                        "soundtrack_of": "<Video %d>" % len(videos),
+                    })
+                    if speed != 1.0:
+                        soundtracks[-1]["speed"] = speed
 
         counters[kind] += 1
         members.append({
@@ -233,19 +309,23 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
             "file": filename,
             "trim": [start, end] if (start or end) else None,
         })
+        # Only when it does something: an unchanged board must hand on the
+        # same cast it always did, or every saved plan reads as out of date.
+        if speed != 1.0 and kind in ("Audio", "Video"):
+            members[-1]["speed"] = speed
 
     # Anything wired in lands after the uploads, numbered on from them.
     for i, img in enumerate(wired_images, start=1):
         if full(images, MAX_IMAGE_SLOTS, "image", "wired ref_image %d" % i):
             continue
         images.append(img)
-        counters["Subject"] += 1
+        counters["Picture"] += 1
         members.append({
             "slot": len(images), "key": "wired_image_%d" % i,
             "role": "character",
             "note": "connected to a ref_image input",
-            "kind": "Subject", "number": counters["Subject"],
-            "tag": "<Subject %d>" % counters["Subject"], "file": "",
+            "kind": "Picture", "number": counters["Picture"],
+            "tag": "<Picture %d>" % counters["Picture"], "file": "",
         })
 
     for i, aud in enumerate(wired_audios, start=1):
@@ -264,6 +344,7 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
         if full(videos, MAX_VIDEO_SLOTS, "video", "wired ref_video %d" % i):
             continue
         videos.append(vid)
+        video_audios.append(None)
         counters["Video"] += 1
         members.append({
             "slot": 0, "key": "wired_video_%d" % i, "role": "video",
@@ -271,6 +352,9 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
             "kind": "Video", "number": counters["Video"],
             "tag": "<Video %d>" % counters["Video"], "file": "",
         })
+
+    members.extend(soundtracks)
+    number_audio(members, counters)
 
     def pad(bucket, size):
         return list(bucket) + [None] * (size - len(bucket))
@@ -284,7 +368,7 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
         "size": len(images),
         "counts": dict(counters),
         "audio_tag": audio_tag,
-        "has_audio": any(a is not None for a in audios),
+        "has_audio": any(a is not None for a in audios + video_audios),
         "has_video": bool(video_paths),
         "video_paths": video_paths,
     }
@@ -295,6 +379,12 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
             lo, hi = m["trim"]
             bits.append("trimmed %.2fs to %s"
                         % (lo, "%.2fs" % hi if hi else "the end"))
+        if m.get("speed"):
+            bits.append("at %gx speed" % m["speed"])
+        if m.get("soundtrack_of"):
+            n = m["soundtrack_of"].strip("<>").split()[-1]
+            bits.append("from video_audio_%s, connect to ref_video_audio"
+                        % n)
         return ", ".join(bits)
 
     tag_reference = "\n".join(
@@ -315,13 +405,19 @@ def assemble(cast_json, wired_images=(), wired_audios=(), wired_videos=()):
     ] + (["", "NOTES", "! " + "\n! ".join(notes)] if notes else []))
 
     return (cast, pad(images, MAX_IMAGE_SLOTS), pad(audios, MAX_AUDIO_SLOTS),
-            pad(videos, MAX_VIDEO_SLOTS), report)
+            pad(videos, MAX_VIDEO_SLOTS),
+            pad(video_audios, MAX_VIDEO_SLOTS), report)
 
 
+# video_audio_N sits directly under video_N so it is plain what belongs
+# together. That moved video_2 onwards and report down, and links are saved by
+# slot index: js/h3_cast_board.js repoints them in a workflow saved with the
+# older layout. Any further change here needs the same treatment.
 OUTPUT_NAMES = (("cast",)
                 + tuple("image_%d" % i for i in range(1, MAX_IMAGE_SLOTS + 1))
                 + tuple("audio_%d" % i for i in range(1, MAX_AUDIO_SLOTS + 1))
-                + tuple("video_%d" % i for i in range(1, MAX_VIDEO_SLOTS + 1))
+                + tuple(name % i for i in range(1, MAX_VIDEO_SLOTS + 1)
+                        for name in ("video_%d", "video_audio_%d"))
                 + ("report",))
 
 CAST_JSON_TOOLTIP = ("managed by the Cast Board UI; press JSON on the node to "
@@ -333,8 +429,9 @@ VIDEO_TIP = ("reference video FRAMES, as the H3 sampler wants them. Connect a "
              "video loader's IMAGE output, not a VIDEO object.")
 
 
-def _flatten(cast, images, audios, videos, report):
-    return (cast,) + tuple(images) + tuple(audios) + tuple(videos) + (report,)
+def _flatten(cast, images, audios, videos, video_audios, report):
+    paired = tuple(x for pair in zip(videos, video_audios) for x in pair)
+    return (cast,) + tuple(images) + tuple(audios) + paired + (report,)
 
 
 try:
@@ -391,8 +488,17 @@ if comfy_io is not None:
                    for i in range(1, MAX_IMAGE_SLOTS + 1)]
                 + [comfy_io.Audio.Output(display_name="audio_%d" % i)
                    for i in range(1, MAX_AUDIO_SLOTS + 1)]
-                + [comfy_io.Image.Output(display_name="video_%d" % i)
-                   for i in range(1, MAX_VIDEO_SLOTS + 1)]
+                + [out for i in range(1, MAX_VIDEO_SLOTS + 1) for out in (
+                    comfy_io.Image.Output(
+                        display_name="video_%d" % i,
+                        tooltip="frames of video card %d at 24 fps. Connect "
+                                "to a ref_video input on the H3 sampler." % i),
+                    comfy_io.Audio.Output(
+                        display_name="video_audio_%d" % i,
+                        tooltip="the sound of video_%d, when \"Use sound\" is "
+                                "on. Connect to the ref_video_audio input "
+                                "with the same number as that video's "
+                                "ref_video input, not to a ref_audio." % i))]
                 + [comfy_io.String.Output(display_name="report")],
             )
 
@@ -449,7 +555,7 @@ else:
 
         RETURN_TYPES = (("H3_CAST",) + ("IMAGE",) * MAX_IMAGE_SLOTS
                         + ("AUDIO",) * MAX_AUDIO_SLOTS
-                        + ("IMAGE",) * MAX_VIDEO_SLOTS + ("STRING",))
+                        + ("IMAGE", "AUDIO") * MAX_VIDEO_SLOTS + ("STRING",))
         RETURN_NAMES = OUTPUT_NAMES
         FUNCTION = "build"
         CATEGORY = CATEGORY

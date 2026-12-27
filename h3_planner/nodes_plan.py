@@ -173,6 +173,15 @@ class H3PlannerProject:
 
 # --------------------------------------------------------------------------
 
+# The Timeline's render control, by label, to store.select's mode.
+RENDER_MODES = {
+    "next pending": "next_pending",
+    "one segment": "manual_index",
+    "range": "range",
+    "failed only": "failed_only",
+}
+
+
 class H3PlannerTimeline:
     """Author, validate and persist the timeline.
 
@@ -210,15 +219,37 @@ class H3PlannerTimeline:
                     "tooltip": "from the Segment Prompter or Treatment Splitter; takes precedence over the JSON below"}),
                 "file_path": ("STRING", {"default": ""}),
                 "cast": ("H3_CAST",),
+                # What to render. Optional and last on purpose: the UI saves
+                # widget values by position, so appending keeps every saved
+                # workflow's values in the widgets they belong to.
+                "render": (list(RENDER_MODES), {
+                    "default": "next pending",
+                    "tooltip": "which segment the `shot` output hands the sampler. The ▶ buttons on the cards set this for you."}),
+                "segment": ("INT", {
+                    "default": 1, "min": 1, "max": 9999,
+                    "tooltip": "the card number, for 'one segment'. It renders even if it already has a clip — a new take."}),
+                "range_from": ("INT", {"default": 1, "min": 1, "max": 9999,
+                                       "tooltip": "first card of the range"}),
+                "range_to": ("INT", {"default": 0, "min": 0, "max": 9999,
+                                     "tooltip": "last card of the range; 0 = to the end"}),
+                "force_rerender": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "discard the stored clip for this pass and shoot another take"}),
+                "reset_stuck": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "force every segment stuck on 'running' back to pending. A cancelled or crashed run leaves one behind."}),
             },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     # segment_count exists to be wired into the Stitcher's min_clips, so the
     # stitch waits for the whole timeline without a number to keep in step by
     # hand. Appended, never inserted: the slot index is what a saved workflow
     # stores, so an existing graph keeps its timeline and report links.
-    RETURN_TYPES = ("H3_TIMELINE", "STRING", "INT")
-    RETURN_NAMES = ("timeline", "report", "segment_count")
+    # `shot` is the clip to render: wire it to H3 Shot Outputs, Pass
+    # Gate, Track Slice and Vault Write. Appended for the same reason.
+    RETURN_TYPES = ("H3_TIMELINE", "STRING", "INT", "H3_SHOT")
+    RETURN_NAMES = ("timeline", "report", "segment_count", "shot")
     FUNCTION = "build"
     CATEGORY = CATEGORY
 
@@ -226,30 +257,129 @@ class H3PlannerTimeline:
     def IS_CHANGED(cls, **kwargs):
         return store.run_token()
 
+    # Every authored field a planner hands over. A whitelist, because runtime
+    # state (clips, take, claimed_at) must not become authored truth. It has
+    # to list every authored field though: the Story Planner's scene grouping,
+    # its opens/ends handover and its spoken lines were all silently dropped
+    # here once, so a replan lost the script and the card strip never saw a
+    # scene.
+    AUTHORED_FIELDS = ("id", "beat", "prompt", "target_duration", "link",
+                       "cast_used", "audio_start", "notes", "source",
+                       "prompt_fingerprint", "scene", "scene_name",
+                       "opens_from", "ends_with", "dialogue", "speaker",
+                       "refine_note", "shots")
+
+    @staticmethod
+    def _previous_authored(timeline_json, names):
+        """The card strip's own segments, by id, from the widget.
+
+        Only the widget knows about a refine or a hand edit by the time the
+        graph runs: the planner upstream has usually saved its own prompts
+        over the timeline on disk a moment earlier. A widget written for a
+        different project is ignored rather than leaking its edits across.
+        """
+        try:
+            doc = json.loads(timeline_json or "")
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(doc, list):
+            doc = {"segments": doc}
+        if not isinstance(doc, dict):
+            return {}
+        owner = doc.get("name") or doc.get("project")
+        if owner and owner not in names:
+            return {}
+        return {s["id"]: s for s in doc.get("segments") or []
+                if isinstance(s, dict) and s.get("id")}
+
+    @classmethod
+    def _adopt(cls, upstream, previous):
+        """Upstream segments, keeping any prompt the user refined or edited.
+
+        The rule, per segment, compares three prompts: the one the planner
+        delivered LAST time (recorded as planned_prompt_hash), the one on the
+        card now, and the one the planner delivers now.
+
+        - card unchanged since last delivery -> take the planner's prompt
+        - card edited, planner delivered the same as last time -> keep the edit
+        - card edited, planner delivered something new -> the planner re-wrote
+          this segment on purpose, so its prompt wins and the lost edit is
+          named in the report
+
+        Without this, a refined prompt lasted exactly until the next queue:
+        the planner in front of the Timeline handed its original prompt back,
+        the refine was overwritten, and the segment rendered the old shot
+        again.
+        """
+        segments, kept, replaced = [], [], []
+        for seg in upstream:
+            row = {k: seg[k] for k in cls.AUTHORED_FIELDS if k in seg}
+            delivered = store.prompt_hash(seg.get("prompt"))
+            row["planned_prompt_hash"] = delivered
+            before = previous.get(seg.get("id"))
+            if before is not None and before.get("prompt") not in (None, ""):
+                mine = store.prompt_hash(before.get("prompt"))
+                recorded = before.get("planned_prompt_hash")
+                if mine != delivered:
+                    if recorded:
+                        edited = mine != recorded
+                        planner_moved = delivered != recorded
+                    else:
+                        # A timeline from before this was recorded. A refine
+                        # leaves its note behind; a plain hand edit cannot be
+                        # told apart from a stale card, so the planner wins
+                        # once and the hash is recorded from here on.
+                        edited = bool((before.get("refine_note") or "").strip())
+                        planner_moved = False
+                    if edited and not planner_moved:
+                        row["prompt"] = before["prompt"]
+                        if before.get("refine_note"):
+                            row["refine_note"] = before["refine_note"]
+                        kept.append(row["id"])
+                    elif edited:
+                        # The note described the prompt that was just lost.
+                        row["refine_note"] = ""
+                        replaced.append(row["id"])
+            segments.append(row)
+        return segments, kept, replaced
+
+    @classmethod
+    def _shot_wired(cls, prompt, unique_id):
+        """Whether anything in the queued graph takes this node's `shot`.
+
+        Claiming marks a segment running. A planning workflow with no sampler
+        would claim one on every queue that nothing ever renders, and the
+        segments would sit stuck on `running` until the stale sweep.
+        """
+        if not isinstance(prompt, dict) or unique_id is None:
+            return False
+        me, slot = str(unique_id), cls.RETURN_NAMES.index("shot")
+        for node in prompt.values():
+            for value in ((node or {}).get("inputs") or {}).values():
+                if (isinstance(value, list) and len(value) == 2
+                        and str(value[0]) == me and value[1] == slot):
+                    return True
+        return False
+
     def build(self, project, source, timeline_json, on_change, reset_failed,
-              file_path="", cast=None, timeline=None):
+              file_path="", cast=None, timeline=None, render="next pending",
+              segment=1, range_from=1, range_to=0, force_rerender=False,
+              reset_stuck=False, prompt=None, unique_id=None):
+        kept_edits, lost_edits = [], []
+        source_is_new = timeline is not None or source != "saved"
         if timeline is not None:
-            # A prompted timeline arrived from upstream. Adopt it wholesale and
-            # mirror it into the widget, so the card strip shows the generated
-            # prompts and hand edits from here on are the authored truth.
+            # A prompted timeline arrived from upstream. Adopt it and mirror it
+            # into the widget, so the card strip shows the generated prompts,
+            # but keep any prompt refined or edited on a card since the
+            # planner last delivered it.
+            previous = self._previous_authored(
+                timeline_json, {project["name"], timeline.get("name")})
+            segments, kept_edits, lost_edits = self._adopt(
+                timeline["segments"], previous)
             authored = {
                 "name": timeline.get("name", project["name"]),
                 "context": timeline.get("context", {}),
-                # A whitelist, because runtime state (clips, take, claimed_at)
-                # must not become authored truth. It has to list every authored
-                # field though: the Story Planner's scene grouping, its
-                # opens/ends handover and its spoken lines were all silently
-                # dropped here, so a replan lost the script and the card strip
-                # never saw a scene.
-                "segments": [
-                    {k: seg[k] for k in
-                     ("id", "beat", "prompt", "target_duration", "link",
-                      "cast_used", "audio_start", "notes", "source",
-                      "prompt_fingerprint", "scene", "scene_name",
-                      "opens_from", "ends_with", "dialogue", "speaker",
-                      "refine_note")
-                     if k in seg}
-                    for seg in timeline["segments"]],
+                "segments": segments,
             }
             raw = json.dumps(authored, indent=1, ensure_ascii=False)
         elif source == "saved":
@@ -316,7 +446,9 @@ class H3PlannerTimeline:
             size = cast.get("size", 0)
             for seg in fresh["segments"]:
                 for kind, numbers in cited_tags(seg["prompt"]).items():
-                    if kind in ("Subject", "Picture"):
+                    # Pictures only: subjects live inside pictures and a
+                    # two-picture cast can hold five of them.
+                    if kind == "Picture":
                         over = sorted(n for n in numbers if n > size)
                         if over:
                             cites = ", ".join("<%s %d>" % (kind, n) for n in over)
@@ -329,8 +461,25 @@ class H3PlannerTimeline:
                 warnings.append("%s has an empty prompt" % seg["id"])
 
         tl_path = project["timeline_path"]
-        existing = store.load(tl_path)
-        timeline = fresh if on_change == "replace" else store.merge(existing, fresh)
+        existing = store.load_live(tl_path)
+        # "replace" starts over when the plan is a new one. Applied on every
+        # queue it also forgot the clip each run had just finished, so the
+        # same project began again from segment 1 forever. A saved timeline is
+        # its own source, so there is nothing to replace it with.
+        starting_over = (on_change == "replace" and source_is_new
+                         and not store.same_plan(existing, fresh))
+        if starting_over:
+            timeline = fresh
+            lost = [s["id"] for s in (existing or {}).get("segments", [])
+                    if s.get("clips")]
+            if lost:
+                warnings.append(
+                    "on_change is 'replace' and the plan changed, so the clips "
+                    "of %s are no longer used (the files stay in the vault). "
+                    "Set on_change to 'merge' to keep the clips of segments "
+                    "that did not change." % ", ".join(lost))
+        else:
+            timeline = store.merge(existing, fresh)
 
         # Rendered clips thrown away because the prompt changed under them.
         # This is the loop that looks like a caching bug: a planner left inside
@@ -361,10 +510,45 @@ class H3PlannerTimeline:
 
         store.save(tl_path, timeline)
 
+        # ---- dispatch: the segment this run renders ------------------------
+        shot, render_note = None, ""
+        if self._shot_wired(prompt, unique_id):
+            from . import nodes_run   # nodes_run imports this module
+            shot, why = nodes_run.claim_shot(
+                project, timeline, RENDER_MODES.get(render, "next_pending"),
+                segment, range_from, range_to, force_rerender, reset_stuck)
+            if shot is None:
+                render_note = why
+                print("[H3Planner] %s" % why.replace("\n", " | "))
+                if nodes_run.ExecutionBlocker is None:   # older ComfyUI
+                    raise RuntimeError(why)
+                # Only `shot` is blocked: the sampler branch is skipped while
+                # timeline, report and segment_count still reach the Stitcher.
+                shot = nodes_run.ExecutionBlocker(None)
+            else:
+                render_note = shot["info"]
+        else:
+            render_note = ("`shot` is not connected, so no segment was "
+                           "claimed. Wire it to H3 Shot Outputs to render.")
+
         target_total = sum(s["target_duration"] for s in timeline["segments"])
         render_total = sum(s["render_duration"] or 0.0
                            for s in timeline["segments"])
         carried = sum(1 for s in timeline["segments"] if s.get("clips"))
+
+        edits = []
+        if kept_edits:
+            edits.append("kept your edited prompt on %s: the planner "
+                         "upstream delivered the same prompt as before, so "
+                         "the edit stands and renders"
+                         % ", ".join(kept_edits))
+        if lost_edits:
+            warnings.append(
+                "REPLACED your edited prompt on %s: the planner re-wrote %s, "
+                "so its new prompt is used. Refine again if you still want "
+                "the change."
+                % (", ".join(lost_edits),
+                   "that segment" if len(lost_edits) == 1 else "those segments"))
 
         report = "\n".join([
             store.summary(timeline, project["render_pass"]),
@@ -373,7 +557,11 @@ class H3PlannerTimeline:
             "back %.3fs" % (target_total, len(timeline["segments"]),
                             render_total, render_total - target_total),
             "%d segment(s) kept existing clips" % carried,
+        ] + edits + [
             "saved to %s" % tl_path,
+            "",
+            "RENDER (%s)" % render,
+            render_note,
         ] + (["", "WARNINGS", "! " + "\n! ".join(warnings)] if warnings else []))
 
         # Hand the authored JSON back to the card strip. Without this the
@@ -392,8 +580,9 @@ class H3PlannerTimeline:
                                     "pass": project["render_pass"],
                                     "width": int(project["width"]),
                                     "height": int(project["height"]),
-                                    "from_input": timeline is not None}]},
-            "result": (timeline, report, len(timeline["segments"])),
+                                    "from_input": timeline is not None,
+                                    "render": render_note}]},
+            "result": (timeline, report, len(timeline["segments"]), shot),
         }
 
 
